@@ -27,6 +27,9 @@ function Resolve-ForjaExecutable {
         if ($Name.Contains('/') -or $Name.Contains('\')) {
             throw (New-ForjaPlanError "PATH executable names must not contain directory separators: $Name")
         }
+        if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($Name)) {
+            throw (New-ForjaPlanError "PATH executable names must not contain wildcard characters: $Name")
+        }
         $paths = @(Get-Command -Name $Name -CommandType Application -All -ErrorAction SilentlyContinue |
             ForEach-Object { $_.Source } |
             Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
@@ -117,6 +120,7 @@ function Get-ForjaExecutionPlanPreview {
     param([Parameter(Mandatory)]$Plan)
 
     [pscustomobject]@{
+        Disclosure          = 'LocalReviewSensitive'
         ConfigurationDigest = $Plan.ConfigurationDigest
         PlanDigest          = $Plan.PlanDigest
         Category            = $Plan.Category
@@ -128,6 +132,27 @@ function Get-ForjaExecutionPlanPreview {
                 Arguments          = @($_.Arguments)
                 WorkingDirectory   = $_.WorkingDirectory
                 Environment        = @($_.Environment | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Value = '<redacted>' } })
+            }
+        })
+    }
+}
+
+function Get-ForjaExecutionPlanShareableSummary {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Plan)
+
+    [pscustomobject]@{
+        Disclosure          = 'ShareableSummary'
+        ConfigurationDigest = $Plan.ConfigurationDigest
+        PlanDigest          = $Plan.PlanDigest
+        Category            = $Plan.Category
+        Commands            = @($Plan.Commands | ForEach-Object {
+            [pscustomobject]@{
+                Id                   = $_.Id
+                ExecutableResolution = $_.ExecutableResolution
+                ExecutableSha256     = $_.ExecutableSha256
+                ArgumentCount        = $_.Arguments.Count
+                EnvironmentCount     = $_.Environment.Count
             }
         })
     }
@@ -158,4 +183,4 @@ function Test-ForjaExecutionPlanCurrent {
     return [pscustomobject]@{ IsCurrent = $true; Reason = 'Current' }
 }
 
-Export-ModuleMember -Function New-ForjaExecutionPlan, Get-ForjaExecutionPlanPreview, Test-ForjaExecutionPlanCurrent
+Export-ModuleMember -Function New-ForjaExecutionPlan, Get-ForjaExecutionPlanPreview, Get-ForjaExecutionPlanShareableSummary, Test-ForjaExecutionPlanCurrent

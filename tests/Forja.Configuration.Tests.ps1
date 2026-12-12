@@ -287,7 +287,7 @@ Describe 'Authorization and guarded native execution' {
         $subject = New-TestPlanAndGrant $script:ConfigPath $TestDrive
         $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
         $result.Outcome | Should -Be 'PARTIAL'
-        $result.Reason | Should -Be 'PlanChangedImmediatelyBeforeInvocation'
+        $result.Reason | Should -Be 'PlanChangedAfterInvocation'
         $result.CommandResults.Count | Should -Be 1
         $script:SideEffectPath | Should -Not -Exist
     }
@@ -297,7 +297,8 @@ Describe 'Authorization and guarded native execution' {
         Write-TestConfiguration $configuration $script:ConfigPath
         $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $null
         $result.Outcome | Should -Be 'BLOCKED'
-        $result.Reason | Should -Match 'Executable could not be resolved'
+        $result.Reason | Should -Be 'PlanUnavailable'
+        $result.Diagnostic | Should -Match 'Executable could not be resolved'
         $script:SideEffectPath | Should -Not -Exist
     }
 
@@ -316,13 +317,15 @@ Describe 'Authorization and guarded native execution' {
         @(Get-Content -LiteralPath $script:SideEffectPath) | Should -Be @('one two', 'three&four')
     }
 
-    It 'refuses reuse of a consumed authorization in the current process' {
+    It 'refuses reuse of a consumed authorization in the current module instance' {
         $subject = New-TestPlanAndGrant $script:ConfigPath $TestDrive
         $first = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
+        [System.IO.File]::Delete($script:SideEffectPath)
         $second = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
         $first.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $second.Outcome | Should -Be 'REFUSED'
         $second.Reason | Should -Be 'AuthorizationAlreadyConsumed'
+        $script:SideEffectPath | Should -Not -Exist
     }
 
     It 'reports native execution failure and the actual exit code' {
@@ -330,7 +333,7 @@ Describe 'Authorization and guarded native execution' {
         Write-TestConfiguration -Configuration (New-TestConfiguration -Code @((New-TestCommand -Arguments $arguments))) -Path $script:ConfigPath
         $subject = New-TestPlanAndGrant $script:ConfigPath $TestDrive
         $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
-        $result.Outcome | Should -Be 'FAILED'
+        $result.Outcome | Should -Be 'UNKNOWN'
         $result.Reason | Should -Be 'NativeProcessExitedNonZero'
         $result.CommandResults[0].ExitCode | Should -Be 23
     }

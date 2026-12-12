@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 
 function ConvertTo-ForjaCanonicalValue {
     [CmdletBinding()]
-    param([Parameter(Mandatory, ValueFromPipeline)]$InputObject)
+    param([Parameter(ValueFromPipeline)][AllowNull()]$InputObject)
 
     process {
         if ($null -eq $InputObject) {
@@ -12,7 +12,9 @@ function ConvertTo-ForjaCanonicalValue {
 
         if ($InputObject -is [System.Collections.IDictionary]) {
             $ordered = [ordered]@{}
-            foreach ($key in @($InputObject.Keys | Sort-Object -CaseSensitive)) {
+            $keys = [string[]]@($InputObject.Keys | ForEach-Object { [string]$_ })
+            [Array]::Sort($keys, [System.StringComparer]::Ordinal)
+            foreach ($key in $keys) {
                 $ordered[[string]$key] = ConvertTo-ForjaCanonicalValue -InputObject $InputObject[$key]
             }
             return $ordered
@@ -20,14 +22,21 @@ function ConvertTo-ForjaCanonicalValue {
 
         if ($InputObject -is [pscustomobject]) {
             $ordered = [ordered]@{}
-            foreach ($property in @($InputObject.PSObject.Properties | Sort-Object Name -CaseSensitive)) {
-                $ordered[$property.Name] = ConvertTo-ForjaCanonicalValue -InputObject $property.Value
+            $propertyNames = [string[]]@($InputObject.PSObject.Properties.Name)
+            [Array]::Sort($propertyNames, [System.StringComparer]::Ordinal)
+            foreach ($propertyName in $propertyNames) {
+                $ordered[$propertyName] = ConvertTo-ForjaCanonicalValue -InputObject $InputObject.$propertyName
             }
             return $ordered
         }
 
         if ($InputObject -is [System.Collections.IEnumerable] -and $InputObject -isnot [string]) {
-            return @($InputObject | ForEach-Object { ConvertTo-ForjaCanonicalValue -InputObject $_ })
+            $items = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in $InputObject) {
+                $items.Add((ConvertTo-ForjaCanonicalValue -InputObject $item))
+            }
+            Write-Output -NoEnumerate $items.ToArray()
+            return
         }
 
         return $InputObject

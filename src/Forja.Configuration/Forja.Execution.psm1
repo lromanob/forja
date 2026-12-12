@@ -5,20 +5,78 @@ Import-Module (Join-Path $PSScriptRoot 'Forja.Configuration.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Forja.Plan.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Forja.Trust.psm1')
 
+$script:ForjaUtcNowProvider = { [datetimeoffset]::UtcNow }
+
+function Get-ForjaUtcNow {
+    return & $script:ForjaUtcNowProvider
+}
+
+function ConvertTo-ForjaCapturedText {
+    param(
+        [AllowNull()][string]$Text,
+        [int]$MaximumLength = 65536
+    )
+
+    if ($null -eq $Text) {
+        $Text = ''
+    }
+    $truncated = $Text.Length -gt $MaximumLength
+    [pscustomobject]@{
+        Text      = if ($truncated) { $Text.Substring(0, $MaximumLength) } else { $Text }
+        Truncated = $truncated
+    }
+}
+
+function Get-ForjaExceptionDiagnostic {
+    param([Parameter(Mandatory)][System.Exception]$Exception)
+
+    $message = ([string]$Exception.Message -replace '[\r\n]+', ' ').Trim()
+    if ($message.Length -gt 512) {
+        $message = $message.Substring(0, 512)
+    }
+    return "$($Exception.GetType().FullName): $message"
+}
+
 function New-ForjaExecutionResult {
     param(
         [Parameter(Mandatory)][string]$Outcome,
         [Parameter(Mandatory)][string]$Reason,
         $Plan,
-        [object[]]$CommandResults = @()
+        [object[]]$CommandResults = @(),
+        [AllowNull()][string]$Diagnostic
     )
 
     [pscustomobject]@{
+        Disclosure          = 'LocalSensitive'
         Outcome             = $Outcome
         Reason              = $Reason
+        Diagnostic          = $Diagnostic
         ConfigurationDigest = if ($null -eq $Plan) { $null } else { $Plan.ConfigurationDigest }
         PlanDigest          = if ($null -eq $Plan) { $null } else { $Plan.PlanDigest }
         CommandResults      = @($CommandResults)
+    }
+}
+
+function Get-ForjaExecutionResultShareableSummary {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Result)
+
+    [pscustomobject]@{
+        Disclosure          = 'ShareableSummary'
+        Outcome             = $Result.Outcome
+        Reason              = $Result.Reason
+        ConfigurationDigest = $Result.ConfigurationDigest
+        PlanDigest          = $Result.PlanDigest
+        CommandResults      = @($Result.CommandResults | ForEach-Object {
+            [pscustomobject]@{
+                Id              = $_.Id
+                ExecutionStatus = $_.ExecutionStatus
+                ProcessStarted  = $_.ProcessStarted
+                ExitCode        = $_.ExitCode
+                StdOutCaptured  = -not [string]::IsNullOrEmpty($_.StdOut)
+                StdErrCaptured  = -not [string]::IsNullOrEmpty($_.StdErr)
+            }
+        })
     }
 }
 
@@ -42,23 +100,102 @@ function Invoke-ForjaNativeCommand {
 
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
+    $processStarted = $false
+    $standardOutput = $null
+    $standardError = $null
     try {
         if (-not $process.Start()) {
-            throw [System.InvalidOperationException]::new("Native process did not start: $($Command.Id)")
+            return [pscustomobject]@{
+                Id                 = $Command.Id
+                ExecutionStatus    = 'NotStarted'
+                ProcessStarted     = $false
+                ExitCode           = $null
+                StdOut             = ''
+                StdErr             = ''
+                StdOutTruncated    = $false
+                StdErrTruncated    = $false
+                Diagnostic         = 'System.InvalidOperationException: Native process did not start.'
+                OutputSensitivity  = 'SensitiveUnreviewed'
+            }
         }
+        $processStarted = $true
         $standardOutput = $process.StandardOutput.ReadToEndAsync()
         $standardError = $process.StandardError.ReadToEndAsync()
         $process.WaitForExit()
+        $stdout = ConvertTo-ForjaCapturedText -Text $standardOutput.GetAwaiter().GetResult()
+        $stderr = ConvertTo-ForjaCapturedText -Text $standardError.GetAwaiter().GetResult()
         [pscustomobject]@{
-            Id       = $Command.Id
-            ExitCode = $process.ExitCode
-            StdOut   = $standardOutput.GetAwaiter().GetResult()
-            StdErr   = $standardError.GetAwaiter().GetResult()
+            Id                 = $Command.Id
+            ExecutionStatus    = 'Exited'
+            ProcessStarted     = $true
+            ExitCode           = $process.ExitCode
+            StdOut             = $stdout.Text
+            StdErr             = $stderr.Text
+            StdOutTruncated    = $stdout.Truncated
+            StdErrTruncated    = $stderr.Truncated
+            Diagnostic         = $null
+            OutputSensitivity  = 'SensitiveUnreviewed'
+        }
+    }
+    catch {
+        $stdoutText = if ($null -ne $standardOutput -and $standardOutput.IsCompletedSuccessfully) { $standardOutput.GetAwaiter().GetResult() } else { '' }
+        $stderrText = if ($null -ne $standardError -and $standardError.IsCompletedSuccessfully) { $standardError.GetAwaiter().GetResult() } else { '' }
+        $stdout = ConvertTo-ForjaCapturedText -Text $stdoutText
+        $stderr = ConvertTo-ForjaCapturedText -Text $stderrText
+        $exitCode = $null
+        if ($processStarted) {
+            try {
+                if ($process.HasExited) { $exitCode = $process.ExitCode }
+            }
+            catch { }
+        }
+        [pscustomobject]@{
+            Id                 = $Command.Id
+            ExecutionStatus    = if ($processStarted) { 'UncertainAfterStart' } else { 'NotStarted' }
+            ProcessStarted     = $processStarted
+            ExitCode           = $exitCode
+            StdOut             = $stdout.Text
+            StdErr             = $stderr.Text
+            StdOutTruncated    = $stdout.Truncated
+            StdErrTruncated    = $stderr.Truncated
+            Diagnostic         = Get-ForjaExceptionDiagnostic -Exception $_.Exception
+            OutputSensitivity  = 'SensitiveUnreviewed'
         }
     }
     finally {
         $process.Dispose()
     }
+}
+
+function Get-ForjaPlanObservation {
+    param(
+        [Parameter(Mandatory)][string]$ConfigurationPath,
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$Category,
+        [Parameter(Mandatory)]$ExpectedPlan
+    )
+
+    try {
+        $configuration = Import-ForjaConfiguration -Path $ConfigurationPath
+        $plan = New-ForjaExecutionPlan -ConfigurationRecord $configuration -RepositoryRoot $RepositoryRoot -Category $Category
+    }
+    catch {
+        return [pscustomobject]@{
+            Status     = 'Unavailable'
+            Reason     = 'PlanIdentityUnavailable'
+            Plan       = $ExpectedPlan
+            Diagnostic = Get-ForjaExceptionDiagnostic -Exception $_.Exception
+        }
+    }
+    if ($plan.ConfigurationDigest -cne $ExpectedPlan.ConfigurationDigest -or $plan.PlanDigest -cne $ExpectedPlan.PlanDigest) {
+        return [pscustomobject]@{ Status = 'Changed'; Reason = 'PlanIdentityChanged'; Plan = $plan; Diagnostic = $null }
+    }
+    $identity = Test-ForjaExecutionPlanCurrent -Plan $plan
+    if (-not $identity.IsCurrent) {
+        $status = if ($identity.Reason -ceq 'ExecutableResolutionChanged') { 'Unavailable' } else { 'Changed' }
+        return [pscustomobject]@{ Status = $status; Reason = $identity.Reason; Plan = $plan; Diagnostic = $identity.Detail }
+    }
+    return [pscustomobject]@{ Status = 'Current'; Reason = 'PlanIdentityCurrent'; Plan = $plan; Diagnostic = $null }
 }
 
 function Invoke-ForjaAuthorizedPlan {
@@ -76,71 +213,72 @@ function Invoke-ForjaAuthorizedPlan {
         $plan = New-ForjaExecutionPlan -ConfigurationRecord $configuration -RepositoryRoot $RepositoryRoot -Category $Category
     }
     catch [System.IO.InvalidDataException] {
-        return New-ForjaExecutionResult -Outcome 'REFUSED' -Reason "InvalidConfiguration: $($_.Exception.Message)" -Plan $null
+        return New-ForjaExecutionResult -Outcome 'REFUSED' -Reason 'InvalidConfiguration' -Plan $null -Diagnostic (Get-ForjaExceptionDiagnostic -Exception $_.Exception)
     }
     catch {
         $outcome = if ($_.Exception.Data['ForjaOutcome']) { [string]$_.Exception.Data['ForjaOutcome'] } else { 'BLOCKED' }
-        return New-ForjaExecutionResult -Outcome $outcome -Reason "PlanUnavailable: $($_.Exception.Message)" -Plan $plan
+        return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanUnavailable' -Plan $plan -Diagnostic (Get-ForjaExceptionDiagnostic -Exception $_.Exception)
     }
 
-    $authorizationResult = Test-ForjaPlanAuthorization -Authorization $Authorization -Plan $plan
+    $authorizationResult = Test-ForjaPlanAuthorization -Authorization $Authorization -Plan $plan -NowUtc (Get-ForjaUtcNow)
     if (-not $authorizationResult.Permitted) {
         return New-ForjaExecutionResult -Outcome $authorizationResult.Outcome -Reason $authorizationResult.Reason -Plan $plan
     }
 
-    try {
-        $currentConfiguration = Import-ForjaConfiguration -Path $ConfigurationPath
-        $currentPlan = New-ForjaExecutionPlan -ConfigurationRecord $currentConfiguration -RepositoryRoot $RepositoryRoot -Category $Category
+    $initialObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $plan
+    if ($initialObservation.Status -ceq 'Unavailable') {
+        return New-ForjaExecutionResult -Outcome 'BLOCKED' -Reason $initialObservation.Reason -Plan $plan -Diagnostic $initialObservation.Diagnostic
     }
-    catch [System.IO.InvalidDataException] {
-        return New-ForjaExecutionResult -Outcome 'REFUSED' -Reason "ConfigurationChangedOrInvalid: $($_.Exception.Message)" -Plan $plan
+    if ($initialObservation.Status -ceq 'Changed') {
+        return New-ForjaExecutionResult -Outcome 'REFUSED' -Reason 'PlanChangedAfterAuthorization' -Plan $initialObservation.Plan
     }
-    catch {
-        return New-ForjaExecutionResult -Outcome 'BLOCKED' -Reason "PlanRecheckUnavailable: $($_.Exception.Message)" -Plan $plan
-    }
-    if ($currentPlan.ConfigurationDigest -cne $plan.ConfigurationDigest -or $currentPlan.PlanDigest -cne $plan.PlanDigest) {
-        return New-ForjaExecutionResult -Outcome 'REFUSED' -Reason 'PlanChangedAfterAuthorization' -Plan $currentPlan
-    }
-    $authorizationRecheck = Use-ForjaPlanAuthorization -Authorization $Authorization -Plan $currentPlan
+    $currentPlan = $initialObservation.Plan
+    $authorizationRecheck = Use-ForjaPlanAuthorization -Authorization $Authorization -Plan $currentPlan -NowUtc (Get-ForjaUtcNow)
     if (-not $authorizationRecheck.Permitted) {
         return New-ForjaExecutionResult -Outcome $authorizationRecheck.Outcome -Reason $authorizationRecheck.Reason -Plan $currentPlan
     }
 
     $results = [System.Collections.Generic.List[object]]::new()
     foreach ($command in $currentPlan.Commands) {
-        try {
-            $latestConfiguration = Import-ForjaConfiguration -Path $ConfigurationPath
-            $latestPlan = New-ForjaExecutionPlan -ConfigurationRecord $latestConfiguration -RepositoryRoot $RepositoryRoot -Category $Category
+        $preObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
+        if ($preObservation.Status -ceq 'Unavailable') {
+            $outcome = if ($results.Count -eq 0) { 'BLOCKED' } else { 'PARTIAL' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanUnavailableBeforeInvocation' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $preObservation.Diagnostic
         }
-        catch {
+        if ($preObservation.Status -ceq 'Changed') {
             $outcome = if ($results.Count -eq 0) { 'REFUSED' } else { 'PARTIAL' }
-            return New-ForjaExecutionResult -Outcome $outcome -Reason "ConfigurationOrPlanRecheckFailed: $($_.Exception.Message)" -Plan $currentPlan -CommandResults $results.ToArray()
+            return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanChangedImmediatelyBeforeInvocation' -Plan $preObservation.Plan -CommandResults $results.ToArray()
         }
-        if ($latestPlan.ConfigurationDigest -cne $currentPlan.ConfigurationDigest -or $latestPlan.PlanDigest -cne $currentPlan.PlanDigest) {
-            $outcome = if ($results.Count -eq 0) { 'REFUSED' } else { 'PARTIAL' }
-            return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanChangedImmediatelyBeforeInvocation' -Plan $latestPlan -CommandResults $results.ToArray()
+
+        $activeAuthorization = Test-ForjaActivePlanAuthorization -Authorization $Authorization -Plan $currentPlan -ExpectedAuthorizationId $authorizationRecheck.AuthorizationId -NowUtc (Get-ForjaUtcNow)
+        if (-not $activeAuthorization.Permitted) {
+            $outcome = if ($results.Count -eq 0) { $activeAuthorization.Outcome } else { 'PARTIAL' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason "AuthorizationNoLongerApplicable:$($activeAuthorization.Reason)" -Plan $currentPlan -CommandResults $results.ToArray()
         }
-        $currentIdentity = Test-ForjaExecutionPlanCurrent -Plan $currentPlan
-        if (-not $currentIdentity.IsCurrent) {
-            $outcome = if ($results.Count -eq 0) { 'REFUSED' } else { 'PARTIAL' }
-            return New-ForjaExecutionResult -Outcome $outcome -Reason $currentIdentity.Reason -Plan $currentPlan -CommandResults $results.ToArray()
+
+        $nativeResult = Invoke-ForjaNativeCommand -Command $command
+        $results.Add($nativeResult)
+        $postObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
+        if ($postObservation.Status -ceq 'Unavailable') {
+            return New-ForjaExecutionResult -Outcome 'UNKNOWN' -Reason 'PlanIdentityUnavailableAfterInvocation' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $postObservation.Diagnostic
         }
-        try {
-            $nativeResult = Invoke-ForjaNativeCommand -Command $command
-            $results.Add($nativeResult)
+        if ($postObservation.Status -ceq 'Changed') {
+            $outcome = if ($nativeResult.ProcessStarted) { 'PARTIAL' } else { 'REFUSED' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanChangedAfterInvocation' -Plan $postObservation.Plan -CommandResults $results.ToArray()
         }
-        catch {
-            $failure = [pscustomobject]@{ Id = $command.Id; ExitCode = $null; StdOut = ''; StdErr = $_.Exception.Message }
-            $results.Add($failure)
-            $outcome = if ($results.Count -eq 1) { 'FAILED' } else { 'PARTIAL' }
-            return New-ForjaExecutionResult -Outcome $outcome -Reason 'NativeInvocationFailed' -Plan $currentPlan -CommandResults $results.ToArray()
+
+        if ($nativeResult.ExecutionStatus -ceq 'NotStarted') {
+            return New-ForjaExecutionResult -Outcome 'FAILED' -Reason 'NativeProcessNotStarted' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $nativeResult.Diagnostic
+        }
+        if ($nativeResult.ExecutionStatus -ceq 'UncertainAfterStart') {
+            return New-ForjaExecutionResult -Outcome 'UNKNOWN' -Reason 'NativeProcessOutcomeUnknown' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $nativeResult.Diagnostic
         }
         if ($nativeResult.ExitCode -ne 0) {
-            $outcome = if ($results.Count -eq 1) { 'FAILED' } else { 'PARTIAL' }
+            $outcome = if ($results.Count -gt 1) { 'PARTIAL' } else { 'UNKNOWN' }
             return New-ForjaExecutionResult -Outcome $outcome -Reason 'NativeProcessExitedNonZero' -Plan $currentPlan -CommandResults $results.ToArray()
         }
     }
     return New-ForjaExecutionResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'AuthorizedPlanCompleted' -Plan $currentPlan -CommandResults $results.ToArray()
 }
 
-Export-ModuleMember -Function Invoke-ForjaAuthorizedPlan
+Export-ModuleMember -Function Invoke-ForjaAuthorizedPlan, Get-ForjaExecutionResultShareableSummary

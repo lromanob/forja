@@ -73,6 +73,17 @@ function Assert-ForjaString {
     }
 }
 
+function Assert-ForjaNoNul {
+    param(
+        [AllowEmptyString()][string]$Value,
+        [Parameter(Mandatory)][string]$JsonPath
+    )
+
+    if ($Value.Contains([char]0)) {
+        throw (New-ForjaConfigurationError "Embedded NUL characters are not supported at $JsonPath.")
+    }
+}
+
 function Assert-ForjaConfigurationV2 {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Configuration)
 
@@ -132,6 +143,7 @@ function Assert-ForjaConfigurationV2 {
             }
             Assert-ForjaObjectKeys -Object $command.executable -Allowed @('name', 'resolution') -Required @('name', 'resolution') -JsonPath "$commandPath.executable"
             Assert-ForjaString -Value $command.executable.name -JsonPath "$commandPath.executable.name" -MaximumLength 1024
+            Assert-ForjaNoNul -Value $command.executable.name -JsonPath "$commandPath.executable.name"
             if ($command.executable.resolution -isnot [string] -or @('absolute', 'path') -cnotcontains $command.executable.resolution) {
                 throw (New-ForjaConfigurationError "Unsupported executable resolution at $commandPath.executable.resolution.")
             }
@@ -146,6 +158,7 @@ function Assert-ForjaConfigurationV2 {
                 if ($command.arguments[$argumentIndex] -isnot [string] -or $command.arguments[$argumentIndex].Length -gt 4096) {
                     throw (New-ForjaConfigurationError "Expected a string of at most 4096 characters at $commandPath.arguments[$argumentIndex].")
                 }
+                Assert-ForjaNoNul -Value $command.arguments[$argumentIndex] -JsonPath "$commandPath.arguments[$argumentIndex]"
             }
 
             if ($command.workingDirectory -isnot [string] -or $command.workingDirectory -cne 'repositoryRoot') {
@@ -177,6 +190,7 @@ function Assert-ForjaConfigurationV2 {
                 if ($variable.value -isnot [string] -or $variable.value.Length -gt 4096) {
                     throw (New-ForjaConfigurationError "Expected a string of at most 4096 characters at $variablePath.value.")
                 }
+                Assert-ForjaNoNul -Value $variable.value -JsonPath "$variablePath.value"
             }
         }
     }
@@ -208,7 +222,7 @@ function Import-ForjaConfiguration {
     }
 
     try {
-        $configuration = ConvertFrom-Json -InputObject $jsonText -AsHashtable -Depth 100
+        $configuration = ConvertFrom-Json -InputObject $jsonText -AsHashtable -Depth 100 -DateKind String
     }
     catch {
         throw (New-ForjaConfigurationError "Unable to parse configuration: $($_.Exception.Message)")
