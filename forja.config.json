@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "projectName": "My Project",
+  "taskIdPattern": "^[A-Z][A-Z0-9]*-[0-9]{1,6}$",
+  "branchPrefix": "feature/",
+  "baseBranch": "main",
+  "worktreeDirectory": "../.forja-worktrees",
+  "checks": {
+    "Docs": [],
+    "Code": []
+  }
+}
