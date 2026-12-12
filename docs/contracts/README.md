@@ -54,6 +54,9 @@ Every conforming implementation MUST enforce these invariants:
 6. Unknown or untracked data MUST be preserved. Destructive cleanup MUST NOT be the default recovery action.
 7. Multi-step operations MUST expose partial and unknown outcomes and MUST NOT claim atomicity that their underlying systems do not provide.
 8. A successful transition MUST record enough evidence to establish its inputs, exact subject, outcome, and resulting state.
+9. Cancellation, abandonment, closure, or another administrative task-phase change MUST NOT erase unresolved possible effects, satisfy a missing reconciliation obligation, or grant destructive cleanup authority.
+
+When more than one pre-execution condition applies, an established prohibition, confirmed identity mismatch, explicit human denial, invalid transition, or confirmed policy violation takes precedence and produces `REFUSED`. Otherwise, a missing or unavailable prerequisite, authorization, sufficiently fresh evidence, tool, or identity observation produces `BLOCKED`. After execution begins, actual or possible side effects control classification as `FAILED`, `PARTIAL`, or `UNKNOWN`; a prerequisite defect discovered later MUST NOT conceal those effects.
 
 ## Contract index
 

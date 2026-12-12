@@ -6,7 +6,7 @@ Every attempted operation MUST end in exactly one reported outcome for that atte
 
 | Outcome | Meaning | Retry and required observation | Evidence and authorization | Preservation and human intervention |
 | --- | --- | --- | --- | --- |
-| `REFUSED` | The request is prohibited or conflicts with an established identity, transition, policy, or explicit denial. No side effect is expected. | Retry only after the request or established condition materially changes. Re-observe the refused condition. | Prior evidence remains historical. Authorization is absent, denied, or inapplicable and MUST be newly established where required. | Preserve all data. Human intervention is required when denial, scope, policy, or risk acceptance must change. |
+| `REFUSED` | The request is prohibited or conflicts with an established identity, transition, policy, confirmed policy violation, or explicit denial. No side effect is expected. | Retry only after the request or established condition materially changes. Re-observe the refused condition. | Prior evidence remains historical. Authorization is denied or inapplicable and MUST be newly established where required. | Preserve all data. Human intervention is required when denial, scope, policy, or risk acceptance must change. |
 | `BLOCKED` | A required prerequisite, identity observation, tool, evidence item, or authorization is missing or stale. No side effect is expected. | Retry after satisfying and freshly observing the prerequisite. | Existing unaffected evidence MAY remain valid; missing/stale evidence cannot support the retry. Existing authority MAY remain valid only if its subject and conditions did not change. | Preserve all data. Human intervention is required only when the missing prerequisite is a human decision or cannot be obtained safely. |
 | `FAILED` | Execution was attempted and a verified negative result occurred, with no side effect beyond the documented failure boundary or with all state conclusively observed. | Retry MAY occur after cause correction and fresh preconditions. | Record the actual failure. Evidence about unchanged subjects MAY remain valid; operation success evidence does not exist. Reuse authorization only if it explicitly covers the retry and target remains unchanged. | Preserve diagnostics and user work. Human intervention depends on risk and authority boundary. |
 | `PARTIAL` | Some side effects occurred, but the complete intended result did not. | Do not repeat the whole operation blindly. Inventory actual state and choose an idempotent continuation, compensation, or deliberate stop. | Pre-operation evidence cannot prove resulting state. Record completed and uncompleted effects. Authorization often requires renewal because recovery has a different target or action. | Preserve artifacts needed for recovery and every unknown/untracked item. Human review is required before consequential compensation or cleanup. |
@@ -14,6 +14,8 @@ Every attempted operation MUST end in exactly one reported outcome for that atte
 | `SUCCEEDED_VERIFIED` | The intended effect occurred and the required postconditions were observed for the exact target. | No retry is needed. A repeated request MUST be recognized or safely produce the same allowed state where idempotency is promised. | Record preconditions, action, actual result, and verified postconditions. Authorization and evidence apply only to their recorded subject. | Preserve required evidence. Any later destructive follow-up remains separately authorized. |
 
 An implementation MUST NOT report `FAILED` merely because a prerequisite was missing, MUST NOT report `SUCCEEDED_VERIFIED` from an accepted request without verified postconditions, and MUST NOT collapse `PARTIAL` or `UNKNOWN` into a generic failure that permits blind retry.
+
+Before execution, classification uses this precedence: an established prohibition, confirmed identity mismatch, explicit human denial, invalid transition, or confirmed policy violation produces `REFUSED`; otherwise a missing or unavailable prerequisite, authorization, sufficiently fresh evidence, tool, or identity observation produces `BLOCKED`. If several conditions coexist, the established refusal condition controls and every relevant condition is recorded. After execution begins, known or possible effects control classification: a later-discovered prerequisite defect MUST NOT downgrade `PARTIAL` or `UNKNOWN` to a preflight outcome.
 
 ## Recovery sequence
 
@@ -29,6 +31,19 @@ Recovery from `FAILED`, `PARTIAL`, or `UNKNOWN` MUST follow this conceptual sequ
 8. execute at most the selected recovery action and verify its postconditions.
 
 Recovery MUST NOT use destructive cleanup to hide uncertainty. Compensation is a new operation with its own prerequisites, authority, outcome, and evidence; it does not erase the original effect.
+
+## Integration reconciliation
+
+After a merge attempt has `PARTIAL` or `UNKNOWN` outcome, the task MUST remain `INTEGRATION_PENDING` until authoritative reconciliation establishes one of these results:
+
+- **Confirmed integration:** a supported strategy establishes the integrated result; integration becomes `VERIFIED` and the task becomes `INTEGRATED`.
+- **Confirmed absence of effects:** authoritative observations establish that no merge occurred, no provider processing remains pending, and no unresolved integration effect remains; integration becomes `NOT_ATTEMPTED` and the task MAY return to `ACTIVE`.
+- **Confirmed partial or inconsistent effects:** the task remains `INTEGRATION_PENDING`; integration is `UNVERIFIED` or `UNKNOWN`, and a separately authorized recovery decision is required.
+- **Continued uncertainty:** the task remains `INTEGRATION_PENDING` with integration `UNKNOWN`; mutation, closure, and destructive cleanup remain prohibited.
+
+A negative provider response is not by itself proof of absence while an operation may still be pending. Reconciliation MUST record a new operation outcome and evidence; it MUST preserve the original attempt and outcome as historical facts. Before any merge retry, the implementation MUST reassess candidate validity, review freshness, merge authorization validity, required provider observations, current base/head identities, and whether policy and the applicable authorization permit the retry.
+
+Cancellation, abandonment, closure intent, or another administrative change MUST NOT remove this reconciliation obligation. Destructive cleanup is `REFUSED` while possible integration effects are unresolved and is `BLOCKED` when the authoritative observation needed to decide safety is unavailable.
 
 ## Idempotency expectations
 

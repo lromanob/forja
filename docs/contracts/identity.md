@@ -2,7 +2,7 @@
 
 ## Identity assertions
 
-An identity assertion states what an observed object is. It MUST include the identity elements relevant to the operation, the observation source, and the observation time. An expected identity states what the task or authorization requires. Comparing an observation with an expectation produces a match, mismatch, or unknown result; absence of proof MUST NOT be treated as a match.
+An identity assertion states what an observed object is. It MUST include the identity elements relevant to the operation, the observation source, and the observation time. An expected identity states what the task or authorization requires. Comparing an observation with an expectation produces a match, mismatch, or unknown result; absence of proof MUST NOT be treated as a match. A confirmed mismatch is an established conflict and requires `REFUSED` for the bound mutation. An identity that cannot yet be observed is an unavailable prerequisite and requires `BLOCKED` before execution.
 
 Identity equality is contextual. Implementations MUST NOT assume a provider URL string, path spelling, remote name, branch name, short object ID, or local tracking ref is globally canonical. The algorithms and serialization used to normalize these values are deferred, but the semantic distinctions below are mandatory.
 
@@ -38,14 +38,19 @@ An implementation MUST observe again immediately before publication, merge, rele
 | Condition | Required result |
 | --- | --- |
 | Repository object database or canonical root is not the expected repository. | Refuse every repository mutation. |
-| Provider repository cannot be established or differs from the authorized target. | Refuse provider mutation; local read-only analysis MAY continue if separately safe. |
+| Provider repository cannot be established. | Provider mutation is `BLOCKED`; local read-only analysis MAY continue if separately safe. |
+| Provider repository is established and differs from the authorized target. | Refuse provider mutation. |
 | Task ID matches but approved scope revision, owner, or objective does not. | Treat as a task mismatch; reassess readiness and authority. |
 | Branch name resembles the task but full ref or repository differs. | Refuse branch-bound mutation. |
 | Worktree path matches but registration, repository, branch, or current commit differs. | Refuse; do not repair, remove, or repurpose the worktree without separate authorization. |
-| Expected base ref matches but exact base commit is absent, stale, or different. | Refuse task start or other base-bound mutation until the correct base is established. |
-| Short commit prefix is ambiguous or full object ID is not verified in the intended repository. | Identity is unknown; refuse subject-bound mutation. |
-| Local candidate differs from the provider PR or remote branch head. | Refuse publication/merge and report both identities. |
-| PR identifier exists in another repository or has an unexpected head/base/state. | Refuse provider action; zero and multiple matches are not success. |
+| Exact base identity cannot be observed or the observation is stale. | Base-bound mutation is `BLOCKED` until a sufficiently fresh identity is established. |
+| Exact base commit is established and differs from the expected commit. | Refuse base-bound mutation. |
+| Short commit prefix is ambiguous or full object ID cannot be verified in the intended repository. | Identity is unknown; subject-bound mutation is `BLOCKED`. |
+| Intended remote task branch is authoritatively absent during authorized initial publication. | Absence is a valid precondition, not a mismatch; creation still requires exact publication authorization and verified postconditions. |
+| Local candidate differs from a known previous remote head during an explicitly authorized update. | Apply the authorized update relation and expected-head conditions; do not treat the known prior head alone as a mismatch or imply force authority. |
+| Local candidate differs from an unexpected remote or PR head, or review acceptance or merge is requested while heads differ. | Refuse and report both identities. |
+| Required PR identity observation is unavailable or ambiguous. | Provider mutation is `BLOCKED`; zero matches is valid only where the selected initial-publication mode expects absence. |
+| PR identifier is established in another repository or has an unexpected head/base/state. | Refuse provider action. |
 | Integrated result cannot be related to the authorized candidate with a supported strategy. | Integration remains `UNVERIFIED` or `UNKNOWN`; refuse closure and cleanup. |
 
 Identity mismatches MUST be reported with the expected and observed identity elements that are safe to disclose. An implementation MUST NOT automatically rewrite the expected target, switch repositories, reset refs, delete worktrees, or use force to make a mismatch disappear.
@@ -57,7 +62,7 @@ The following relationships MUST be maintained:
 1. A task selects a base ref/commit and a distinct task branch/worktree context; none of those names substitutes for the task ID.
 2. A worktree belongs to exactly one observed repository registration and has one current checkout state at an observation time.
 3. A candidate commit belongs to the intended repository and is reachable or otherwise associated with the task branch according to later FORJA-004 policy; reachability alone does not establish authorization or task scope.
-4. A published PR is bound to a provider repository and observed head/base identities. The local candidate and provider head must be compared explicitly when that equality is required.
+4. A published PR is bound to a provider repository and observed head/base identities. The local candidate and provider head MUST be compared explicitly when equality is required. Publication preconditions MAY instead identify an absent remote head or an exact known previous head when the authorized operation is responsible for creating or safely updating it; postconditions then require equality with the authorized candidate.
 5. An integrated result is a new identity, not an alias for the original candidate. Squash and rebase strategies may create different commits; FORJA-007 owns the supported proof strategies.
 
 ## Deferred implementation choices

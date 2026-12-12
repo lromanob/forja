@@ -40,16 +40,22 @@ An empty required check set MUST NOT produce verification PASS. Aggregate verifi
 
 Evidence is complete only if all required fields, checks, outcomes, and limitations are present and mutually consistent. Evidence is sufficiently fresh only if no relevant subject, configuration, environment condition, provider state, or policy prerequisite has changed or exceeded its operation-specific freshness rule.
 
+Staleness MUST identify the affected dependency rather than imply that the immutable candidate commit itself changed. An unchanged candidate MAY be revalidated when dependent evidence expires. A different commit MUST be explicitly selected as a new candidate. If the commit remains the same while relevant configuration or trust conditions change, the effective verification subject changes and every dependent decision MUST be reassessed.
+
+Evidence MUST NOT be invalidated merely because some observation changed. An explicit applicability rule MAY preserve evidence only when it proves that the change cannot affect the evidence subject, check definition or success condition, trust decision, or consuming transition. The rule and proof MUST be recorded.
+
 An implementation MUST keep historical evidence after invalidation and label it stale or superseded; it MUST NOT rewrite the historical result. Stale PASS remains evidence that a past subject passed, not evidence that the current subject passes.
 
 ## Invalidation rules
 
 | Event | Required evidence effect |
 | --- | --- |
-| Candidate commit changes after validation. | Candidate-bound validation, review, and authorization evidence becomes stale for the new candidate; applicable checks MUST be rerun. |
-| Relevant configuration changes. | Checks, trust decisions, review, and authorizations dependent on that configuration become stale, even if source files are otherwise unchanged. |
+| Candidate commit changes after validation. | The changed commit MUST be selected as a new candidate. Candidate-bound validation, review, and authorization evidence for the prior candidate remains historical and is stale for the new candidate; applicable checks MUST be rerun. |
+| The exact candidate is unchanged but dependent evidence exceeds its freshness rule. | Candidate becomes `STALE`; establish current configuration and trust conditions, then rerun the affected checks. Unaffected evidence MAY remain current only under an explicit applicability rule. |
+| Relevant configuration changes while the commit remains unchanged. | Candidate becomes `STALE`; checks, trust decisions, review, and authorizations dependent on that configuration become stale and MUST be reassessed against the changed effective subject. |
+| An observed change is explicitly proven irrelevant to an evidence item. | Preserve that item as current and record the applicability rule and proof; do not transfer this conclusion to other evidence without evaluating its dependencies. |
 | A required check is unavailable. | Record `NOT RUN` with the reason; verification is incomplete and transitions requiring it are blocked. |
-| Local candidate and remote/provider head differ. | Neither local nor provider evidence proves equality. Publication/merge evidence is insufficient until both are freshly observed and reconciled without rewriting the expected target. |
+| Local candidate and remote/provider head differ unexpectedly. | Neither local nor provider evidence proves equality. Review acceptance and merge remain blocked or refused as applicable. Publication update may proceed only when the remote head is the exact known previous candidate covered by policy and authorization; otherwise the mismatch is refused. |
 | Validation mutates the repository, candidate, configuration, or relevant environment. | Pre-mutation evidence cannot certify the post-mutation subject. Record the mutation and re-establish the final subject before any PASS claim; unexpected mutation invalidates the run. |
 | PR head, base, content, or relevant metadata changes after review. | Review evidence becomes stale where the change can affect the decision; the current exact subject requires review again. |
 | Required provider observation ages past its freshness rule or a concurrent change is detected. | Provider-dependent evidence becomes stale; query the provider again before the transition. |

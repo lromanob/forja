@@ -28,12 +28,12 @@ Authorization MAY be recorded in different systems, but an implementation MUST b
 | Task start and bounded implementation | The owner approves the task identity, scope revision, task context, and implementation boundary. This grant MAY cover ordinary reversible edits, local builds, and read-only inspection described by the verification plan. |
 | Executable configuration trust | A human explicitly trusts the exact reviewed configuration or command subject under the later FORJA-003 model. General task approval MUST NOT silently trust changed or newly executable instructions. |
 | Validation | The validation plan and any side effects MUST be within the bounded implementation grant; execution of trust-sensitive commands requires the applicable exact configuration trust. Read-only static checks need no repeated confirmation when already in scope. |
-| Publication | A human authorizes creation or update of the specific provider review object for the exact repository, head candidate, base, content/disclosure scope, and draft status. |
+| Publication | A human authorizes the exact repository, candidate, base, content/disclosure scope, and draft status. The grant MUST distinguish initial publication, verification of an already matching publication, or update from an exact observed previous remote candidate, and MUST explicitly cover each required remote-ref creation/update and review-object creation/update. It MUST NOT imply force authority. |
 | Review | A reviewer accepts or requests changes for an exact candidate and relevant configuration. Review is an assessment, not authorization to publish or merge unless the same human separately exercises an authorized role and records that distinct decision. |
 | Merge | A human authorizes one supported merge action for an exact repository, PR, head candidate, base target, strategy, and conditions. Publication approval MUST NOT satisfy this boundary. |
 | Risk acceptance | The owner or designated risk authority accepts a named residual risk for a named subject and transition. It MUST NOT waive unrelated failed checks or future changes. |
 | Release | A human release authority approves the exact release commit, artifacts, version, supported scope, and release action after all release gates are evaluated. Merge approval is insufficient. |
-| Destructive cleanup | A human authorizes deletion or irreversible mutation of exact verified resources after current cleanliness, registration, identity, and unknown-data checks. Closure or cancellation is insufficient. |
+| Destructive cleanup | A human authorizes deletion or irreversible mutation of exact verified resources after current cleanliness, registration, identity, unknown-data, and unresolved-effect checks. Closure, cancellation, abandonment, or administrative intent is insufficient, and authorization cannot waive unresolved possible integration effects. |
 
 Credential, authentication, permission, repository-setting, and force operations are separate consequential actions and require explicit authorization even when they might unblock an otherwise authorized task.
 
@@ -58,7 +58,7 @@ A material change requires reauthorization for the changed action and subject. R
 
 ## Denial, absence, and revocation
 
-- Missing authorization means the operation is `BLOCKED` before mutation.
+- Missing, expired, stale, or not-yet-established authorization means the operation is `BLOCKED` before mutation unless another established prohibition independently requires `REFUSED`.
 - Explicit denial means the operation is `REFUSED`; an implementation MUST NOT repeatedly solicit or bypass the denial without a material, disclosed change in the request.
 - Revocation stops any not-yet-performed action. If execution may already have begun, the outcome is `PARTIAL` or `UNKNOWN` until observed; revocation cannot erase completed side effects.
 - When grantor identity or authority is unknown, the operation MUST be treated as unauthorized.
@@ -67,6 +67,6 @@ Authorization records and denial/revocation records MUST be preserved as evidenc
 
 ## Separation from evidence and identity
 
-Authorization answers “may this action be attempted?” Identity answers “what is the subject and target?” Evidence answers “what was observed or verified?” None substitutes for another. A valid grant with a mismatched identity MUST be refused; a matching identity with no grant remains blocked; and passing evidence never creates authority.
+Authorization answers “may this action be attempted?” Identity answers “what is the subject and target?” Evidence answers “what was observed or verified?” None substitutes for another. A valid grant with a confirmed mismatched identity MUST be refused; an unavailable identity observation or matching identity with no grant remains blocked; and passing evidence never creates authority.
 
 This contract does not define authentication, signatures, access-control services, or cryptographic protocols. Implementations MAY use such mechanisms, but they MUST preserve these semantics.
