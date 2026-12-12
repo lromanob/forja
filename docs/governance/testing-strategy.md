@@ -1,6 +1,6 @@
 # Testing strategy
 
-FORJA will use layered, incremental tests. Pester is the initial candidate for PowerShell tests, but no dependency is selected or installed by this baseline.
+FORJA uses layered, incremental tests. Pester `5.7.1` is the exact version selected for the initial PowerShell configuration and trust-boundary suite and is pinned in [`tests/requirements.psd1`](../../tests/requirements.psd1). That selection does not certify other components, PowerShell versions, or platforms.
 
 ## Test layers
 

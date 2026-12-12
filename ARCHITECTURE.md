@@ -4,7 +4,7 @@
 
 This document defines the initial conceptual architecture. It separates durable workflow concepts from the first execution technology so that a future implementation can replace PowerShell without redefining the core contracts. The [core workflow contracts](docs/contracts/README.md) are normative for lifecycle, identity, authorization, evidence, and failure semantics; this document supplies their architectural context.
 
-The architecture is proposed, not certified. The repository currently contains documentation, a sample configuration, and six experimental PowerShell scripts. Definitive evidence and configuration schemas are intentionally deferred to FORJA-005 and FORJA-003.
+The architecture is proposed, not certified. The repository contains normative contracts, a versioned configuration and trust component, a legacy sample configuration, and six experimental PowerShell scripts. Definitive commit-bound evidence remains deferred to FORJA-005.
 
 ## Architectural principles
 
@@ -54,7 +54,7 @@ Local remote-tracking refs can be stale. Provider state must be refreshed or que
 
 Configuration has two conceptual classes: declarative policy and executable instructions. Any field capable of selecting or constructing a command, script, path, provider action, or approval rule is trust-sensitive. Configuration must be reviewed at the exact commit before execution and must not silently expand authority.
 
-The schema, validation rules, trust provenance, inheritance, and safe command model remain open for FORJA-003. The current JSON file is a sample, not the definitive contract.
+FORJA configuration v2 defines the schema, strict validation, structured command model, deterministic configuration and plan identities, external per-plan authorization, preview, and guarded invocation. The root JSON file remains a legacy v1 sample. The [configuration schema and trust model](docs/solo/configuration.md) documents the implemented boundary and limitations; FORJA-005 owns its integration with commit-bound validation evidence.
 
 ## Task lifecycle
 
@@ -79,10 +79,10 @@ Remote-tracking refs must be treated as cached observations. Closure cannot equa
 
 ## Open decisions
 
-- Definitive configuration and evidence schemas and a machine-readable workflow representation.
+- Definitive evidence schemas and a machine-readable workflow representation.
 - Canonical repository identity across remote URL aliases, forks, and provider transfers.
 - Supported merge-verification strategies and evidence retention.
-- Command execution and configuration provenance rules.
+- Persistent authorization, caller authentication, replay resistance across processes, and indirect executable dependency identity.
 - Cross-platform path, process, and shell semantics.
 - Private vulnerability-reporting channel and release support model.
 

@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/lromanob/forja/schemas/forja-config-v2.schema.json",
+  "title": "FORJA configuration version 2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "projectName", "task", "repository", "checks"],
+  "properties": {
+    "schemaVersion": { "const": 2 },
+    "projectName": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idPattern", "branchPrefix"],
+      "properties": {
+        "idPattern": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+        "branchPrefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._/-]+/$"
+        }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["baseBranch", "worktreeDirectory"],
+      "properties": {
+        "baseBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9._/-]+$"
+        },
+        "worktreeDirectory": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S" }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Code", "Docs"],
+      "properties": {
+        "Code": { "$ref": "#/definitions/checkList" },
+        "Docs": { "$ref": "#/definitions/checkList" }
+      }
+    }
+  },
+  "definitions": {
+    "checkList": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/definitions/check" }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "executable", "arguments", "workingDirectory", "environment"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9.-]*$"
+        },
+        "executable": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "resolution"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^(?=.*\\S)[^\\u0000]+$" },
+            "resolution": { "type": "string", "enum": ["absolute", "path"] }
+          }
+        },
+        "arguments": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "type": "string", "maxLength": 4096, "pattern": "^[^\\u0000]*$" }
+        },
+        "workingDirectory": { "const": "repositoryRoot" },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["inherit", "variables"],
+          "properties": {
+            "inherit": { "const": false },
+            "variables": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "value"],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                  },
+                  "value": { "type": "string", "maxLength": 4096, "pattern": "^[^\\u0000]*$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

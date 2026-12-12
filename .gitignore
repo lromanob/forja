@@ -1,4 +1,5 @@
 .forja/
+.test-dependencies/
 *.log
 .DS_Store
 .vscode/

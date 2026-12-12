@@ -20,7 +20,7 @@ These are design principles, not claims that FORJA provides a security boundary.
 
 | Status | Scope |
 | --- | --- |
-| Current implementation | Initial documentation, a sample configuration, and six unverified PowerShell scripts retained for development and traceability. |
+| Current implementation | Normative workflow contracts, a versioned configuration/trust component with isolated tests, a legacy sample configuration, and six experimental scripts retained for development and traceability. |
 | Proposed architecture | Workflow contracts, repository/task identities, evidence-bound validation, explicit authorization boundaries, and provider adapters. |
 | Future capabilities | A certified FORJA Solo workflow, GitHub integration, portable execution layers, and the FORJA Agents design track. |
 | Unsupported today | Production use, autonomous approval or merge, destructive cleanup guarantees, security isolation, certified cross-platform operation, and a supported installation path. |
@@ -31,7 +31,7 @@ FORJA Solo is the first planned workflow implementation. FORJA Agents is future 
 
 PowerShell 7 is the preferred initial implementation target. Windows PowerShell 5.1 support depends on future tests. Linux and macOS are portability targets, not certified platforms. GitHub is the first planned repository provider; other providers may be added through adapters.
 
-The repository configuration is executable trust-sensitive input because validation commands may run local processes. Its definitive schema and trust rules are intentionally deferred to FORJA-003.
+Repository configuration is executable trust-sensitive input because validation commands may run local processes. FORJA configuration v2 now defines strict structured commands, deterministic plan identity, read-only preview, external per-plan authorization, and guarded native invocation. See the [configuration schema and trust model](docs/solo/configuration.md). This component is not an operational workflow, authentication service, or security sandbox; FORJA-005 still owns commit-bound validation and evidence integration.
 
 ## Bootstrap exception
 
@@ -50,7 +50,7 @@ Dogfooding will begin only after the required identity, configuration-trust, val
 - [Release policy](docs/governance/release-policy.md)
 - [Initial implementation decision](docs/adr/0001-initial-implementation-strategy.md)
 - [FORJA Solo workflow concept](docs/solo/workflow.md)
-- [Configuration concept](docs/solo/configuration.md)
+- [Configuration schema and trust model](docs/solo/configuration.md)
 - [FORJA Agents vision](docs/agents/vision.md)
 - [Security policy and limitations](SECURITY.md)
 
