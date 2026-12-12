@@ -232,6 +232,87 @@ Describe 'CFG-CR-003 post-invocation plan verification' {
         $result.Reason | Should -Be 'PlanIdentityUnavailableAfterInvocation'
         $result.CommandResults.Count | Should -Be 1
     }
+
+    It 'returns the same result shape for current and confirmed changed identities' {
+        Write-CorrectionConfiguration (New-CorrectionConfiguration) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+
+        $current = Test-ForjaExecutionPlanCurrent $subject.Plan
+        $current.PSObject.Properties.Name | Should -Be @('IsCurrent', 'Reason', 'Detail')
+        $current.IsCurrent | Should -BeTrue
+        $current.Detail | Should -BeNullOrEmpty
+
+        $originalExecutableSha256 = $subject.Plan.Commands[0].ExecutableSha256
+        $subject.Plan.Commands[0].ExecutableSha256 = '0' * 64
+        $executableChanged = Test-ForjaExecutionPlanCurrent $subject.Plan
+        $executableChanged.PSObject.Properties.Name | Should -Be @('IsCurrent', 'Reason', 'Detail')
+        $executableChanged.IsCurrent | Should -BeFalse
+        $executableChanged.Reason | Should -Be 'ExecutableIdentityChanged'
+        $executableChanged.Detail | Should -BeNullOrEmpty
+
+        $subject.Plan.Commands[0].ExecutableSha256 = $originalExecutableSha256
+        $subject.Plan.PlanDigest = '0' * 64
+        $planChanged = Test-ForjaExecutionPlanCurrent $subject.Plan
+        $planChanged.PSObject.Properties.Name | Should -Be @('IsCurrent', 'Reason', 'Detail')
+        $planChanged.IsCurrent | Should -BeFalse
+        $planChanged.Reason | Should -Be 'PlanIdentityChanged'
+        $planChanged.Detail | Should -BeNullOrEmpty
+    }
+
+    It 'returns nullable detail for unavailable working directory and executable observations' {
+        $temporaryRoot = Join-Path $TestDrive 'temporary-root'
+        [void][System.IO.Directory]::CreateDirectory($temporaryRoot)
+        Write-CorrectionConfiguration (New-CorrectionConfiguration) $script:ConfigPath
+        $workingDirectorySubject = New-CorrectionSubject $script:ConfigPath $temporaryRoot
+        [System.IO.Directory]::Delete($temporaryRoot)
+
+        $workingDirectoryUnavailable = Test-ForjaExecutionPlanCurrent $workingDirectorySubject.Plan
+        $workingDirectoryUnavailable.PSObject.Properties.Name | Should -Be @('IsCurrent', 'Reason', 'Detail')
+        $workingDirectoryUnavailable.Reason | Should -Be 'WorkingDirectoryUnavailable'
+        $workingDirectoryUnavailable.Detail | Should -BeNullOrEmpty
+
+        $temporaryExecutable = Join-Path $TestDrive 'temporary-pwsh.exe'
+        Copy-Item -LiteralPath $script:PowerShellPath -Destination $temporaryExecutable
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code @((New-CorrectionCommand -Executable $temporaryExecutable))) $script:ConfigPath
+        $executableSubject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        [System.IO.File]::Delete($temporaryExecutable)
+
+        $executableUnavailable = Test-ForjaExecutionPlanCurrent $executableSubject.Plan
+        $executableUnavailable.PSObject.Properties.Name | Should -Be @('IsCurrent', 'Reason', 'Detail')
+        $executableUnavailable.Reason | Should -Be 'ExecutableResolutionChanged'
+        $executableUnavailable.Detail | Should -Match 'Resolved executable is not a file'
+    }
+
+    It 'classifies an unavailable working-directory observation as a controlled blocked result' {
+        $marker = Join-Path $TestDrive 'unavailable-observation.txt'
+        $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:WriterFixture, $marker, 'must-not-run')
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code @((New-CorrectionCommand -Arguments $arguments))) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        Mock -ModuleName Forja.Execution Test-ForjaExecutionPlanCurrent {
+            [pscustomobject]@{ IsCurrent = $false; Reason = 'WorkingDirectoryUnavailable'; Detail = $null }
+        }
+
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'WorkingDirectoryUnavailable'
+        $result.Diagnostic | Should -BeNullOrEmpty
+        $marker | Should -Not -Exist
+    }
+
+    It 'distinguishes a confirmed identity change from an unavailable observation' {
+        $marker = Join-Path $TestDrive 'changed-observation.txt'
+        $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:WriterFixture, $marker, 'must-not-run')
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code @((New-CorrectionCommand -Arguments $arguments))) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        Mock -ModuleName Forja.Execution Test-ForjaExecutionPlanCurrent {
+            [pscustomobject]@{ IsCurrent = $false; Reason = 'ExecutableIdentityChanged'; Detail = $null }
+        }
+
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
+        $result.Outcome | Should -Be 'REFUSED'
+        $result.Reason | Should -Be 'PlanChangedAfterAuthorization'
+        $marker | Should -Not -Exist
+    }
 }
 
 Describe 'CFG-CR-004 native failure and uncertain effects' {
@@ -278,6 +359,57 @@ Describe 'CFG-CR-004 native failure and uncertain effects' {
         $result.Outcome | Should -Be 'PARTIAL'
         $result.CommandResults.Count | Should -Be 2
         $result.CommandResults[1].ExitCode | Should -Be 19
+        $script:MarkerPath | Should -Exist
+    }
+
+    It 'reports PARTIAL and retains both results when a later command cannot start' {
+        $notExecutable = Join-Path $TestDrive 'second-not-executable.txt'
+        'not executable' | Set-Content -LiteralPath $notExecutable -NoNewline
+        $firstArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:WriterFixture, $script:MarkerPath, 'first')
+        $commands = @(
+            (New-CorrectionCommand -Id 'completed-first' -Arguments $firstArguments),
+            (New-CorrectionCommand -Id 'not-started-second' -Executable $notExecutable -Arguments @())
+        )
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
+        $result.Outcome | Should -Be 'PARTIAL'
+        $result.Reason | Should -Be 'NativeProcessNotStarted'
+        $result.CommandResults.Count | Should -Be 2
+        $result.CommandResults[0].ExecutionStatus | Should -Be 'Exited'
+        $result.CommandResults[0].ProcessStarted | Should -BeTrue
+        $result.CommandResults[0].ExitCode | Should -Be 0
+        $result.CommandResults[1].ExecutionStatus | Should -Be 'NotStarted'
+        $result.CommandResults[1].ProcessStarted | Should -BeFalse
+        $script:MarkerPath | Should -Exist
+    }
+
+    It 'preserves PARTIAL when a changed post-observation follows earlier effects and a no-start' {
+        $notExecutable = Join-Path $TestDrive 'changed-second-not-executable.txt'
+        'not executable' | Set-Content -LiteralPath $notExecutable -NoNewline
+        $firstArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:WriterFixture, $script:MarkerPath, 'first')
+        $commands = @(
+            (New-CorrectionCommand -Id 'completed-first' -Arguments $firstArguments),
+            (New-CorrectionCommand -Id 'not-started-second' -Executable $notExecutable -Arguments @())
+        )
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        $script:ObservationCall = 0
+        Mock -ModuleName Forja.Execution Get-ForjaPlanObservation {
+            $script:ObservationCall++
+            if ($script:ObservationCall -eq 5) {
+                return [pscustomobject]@{ Status = 'Changed'; Reason = 'PlanIdentityChanged'; Plan = $ExpectedPlan; Diagnostic = $null }
+            }
+            return [pscustomobject]@{ Status = 'Current'; Reason = 'PlanIdentityCurrent'; Plan = $ExpectedPlan; Diagnostic = $null }
+        }
+
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant
+        $result.Outcome | Should -Be 'PARTIAL'
+        $result.Reason | Should -Be 'PlanChangedAfterInvocation'
+        $result.CommandResults.Count | Should -Be 2
+        $result.CommandResults[0].ProcessStarted | Should -BeTrue
+        $result.CommandResults[1].ProcessStarted | Should -BeFalse
         $script:MarkerPath | Should -Exist
     }
 }

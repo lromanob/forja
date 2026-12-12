@@ -163,7 +163,7 @@ function Test-ForjaExecutionPlanCurrent {
     param([Parameter(Mandatory)]$Plan)
 
     if (-not (Test-Path -LiteralPath $Plan.RepositoryRoot -PathType Container)) {
-        return [pscustomobject]@{ IsCurrent = $false; Reason = 'WorkingDirectoryUnavailable' }
+        return [pscustomobject]@{ IsCurrent = $false; Reason = 'WorkingDirectoryUnavailable'; Detail = $null }
     }
     foreach ($command in $Plan.Commands) {
         try {
@@ -173,14 +173,14 @@ function Test-ForjaExecutionPlanCurrent {
             return [pscustomobject]@{ IsCurrent = $false; Reason = 'ExecutableResolutionChanged'; Detail = $_.Exception.Message }
         }
         if ($current.Path -cne $command.ResolvedExecutable -or $current.Sha256 -cne $command.ExecutableSha256) {
-            return [pscustomobject]@{ IsCurrent = $false; Reason = 'ExecutableIdentityChanged' }
+            return [pscustomobject]@{ IsCurrent = $false; Reason = 'ExecutableIdentityChanged'; Detail = $null }
         }
     }
     $currentDigest = Get-ForjaObjectIdentity -InputObject (Get-ForjaPlanIdentityContent -Plan $Plan)
     if ($currentDigest -cne $Plan.PlanDigest) {
-        return [pscustomobject]@{ IsCurrent = $false; Reason = 'PlanIdentityChanged' }
+        return [pscustomobject]@{ IsCurrent = $false; Reason = 'PlanIdentityChanged'; Detail = $null }
     }
-    return [pscustomobject]@{ IsCurrent = $true; Reason = 'Current' }
+    return [pscustomobject]@{ IsCurrent = $true; Reason = 'Current'; Detail = $null }
 }
 
 Export-ModuleMember -Function New-ForjaExecutionPlan, Get-ForjaExecutionPlanPreview, Get-ForjaExecutionPlanShareableSummary, Test-ForjaExecutionPlanCurrent

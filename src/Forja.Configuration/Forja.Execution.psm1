@@ -192,7 +192,7 @@ function Get-ForjaPlanObservation {
     }
     $identity = Test-ForjaExecutionPlanCurrent -Plan $plan
     if (-not $identity.IsCurrent) {
-        $status = if ($identity.Reason -ceq 'ExecutableResolutionChanged') { 'Unavailable' } else { 'Changed' }
+        $status = if ($identity.Reason -cin @('ExecutableResolutionChanged', 'WorkingDirectoryUnavailable')) { 'Unavailable' } else { 'Changed' }
         return [pscustomobject]@{ Status = $status; Reason = $identity.Reason; Plan = $plan; Diagnostic = $identity.Detail }
     }
     return [pscustomobject]@{ Status = 'Current'; Reason = 'PlanIdentityCurrent'; Plan = $plan; Diagnostic = $null }
@@ -256,6 +256,7 @@ function Invoke-ForjaAuthorizedPlan {
             return New-ForjaExecutionResult -Outcome $outcome -Reason "AuthorizationNoLongerApplicable:$($activeAuthorization.Reason)" -Plan $currentPlan -CommandResults $results.ToArray()
         }
 
+        $hadEstablishedEffects = @($results | Where-Object { $_.ProcessStarted }).Count -gt 0
         $nativeResult = Invoke-ForjaNativeCommand -Command $command
         $results.Add($nativeResult)
         $postObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
@@ -263,12 +264,13 @@ function Invoke-ForjaAuthorizedPlan {
             return New-ForjaExecutionResult -Outcome 'UNKNOWN' -Reason 'PlanIdentityUnavailableAfterInvocation' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $postObservation.Diagnostic
         }
         if ($postObservation.Status -ceq 'Changed') {
-            $outcome = if ($nativeResult.ProcessStarted) { 'PARTIAL' } else { 'REFUSED' }
+            $outcome = if ($hadEstablishedEffects -or $nativeResult.ProcessStarted) { 'PARTIAL' } else { 'REFUSED' }
             return New-ForjaExecutionResult -Outcome $outcome -Reason 'PlanChangedAfterInvocation' -Plan $postObservation.Plan -CommandResults $results.ToArray()
         }
 
         if ($nativeResult.ExecutionStatus -ceq 'NotStarted') {
-            return New-ForjaExecutionResult -Outcome 'FAILED' -Reason 'NativeProcessNotStarted' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $nativeResult.Diagnostic
+            $outcome = if ($hadEstablishedEffects) { 'PARTIAL' } else { 'FAILED' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason 'NativeProcessNotStarted' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $nativeResult.Diagnostic
         }
         if ($nativeResult.ExecutionStatus -ceq 'UncertainAfterStart') {
             return New-ForjaExecutionResult -Outcome 'UNKNOWN' -Reason 'NativeProcessOutcomeUnknown' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $nativeResult.Diagnostic
