@@ -47,9 +47,10 @@ An implementation MUST observe again immediately before publication, merge, rele
 | Exact base commit is established and differs from the expected commit. | Refuse base-bound mutation. |
 | Short commit prefix is ambiguous or full object ID cannot be verified in the intended repository. | Identity is unknown; subject-bound mutation is `BLOCKED`. |
 | Intended remote task branch is authoritatively absent during authorized initial publication. | Absence is a valid precondition, not a mismatch; creation still requires exact publication authorization and verified postconditions. |
+| Remote task branch is authoritatively established at the exact selected and verified candidate, while the intended PR is authoritatively absent and no creation request remains pending. | This is a valid PR-only publication or recovery precondition; do not repeat or alter the remote-ref update, and verify the created PR's repository, exact head, and base. |
 | Local candidate differs from a known previous remote head during an explicitly authorized update. | Apply the authorized update relation and expected-head conditions; do not treat the known prior head alone as a mismatch or imply force authority. |
 | Local candidate differs from an unexpected remote or PR head, or review acceptance or merge is requested while heads differ. | Refuse and report both identities. |
-| Required PR identity observation is unavailable or ambiguous. | Provider mutation is `BLOCKED`; zero matches is valid only where the selected initial-publication mode expects absence. |
+| Required PR identity observation is unavailable or ambiguous. | Provider mutation is `BLOCKED`; zero matches is valid only where the selected publication mode requires authoritative absence and any prior creation request has been reconciled. |
 | PR identifier is established in another repository or has an unexpected head/base/state. | Refuse provider action. |
 | Integrated result cannot be related to the authorized candidate with a supported strategy. | Integration remains `UNVERIFIED` or `UNKNOWN`; refuse closure and cleanup. |
 

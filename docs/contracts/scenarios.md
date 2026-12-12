@@ -195,14 +195,14 @@ These technology-independent scenarios define observable behavior for later unit
 - **Evidence implications:** record `C1`, `C2`, `CX`, observation times, and every possible effect.
 - **Authorization implications:** the grant conditioned on `C1` is inapplicable to `CX`; force or overwrite is not implied.
 
-### `SC-022` Remote ref updated but PR creation fails or is unknown
+### `SC-022` Remote ref updated but PR creation fails, is unknown, or later resumes
 
 - **Given:** initial publication of `C1` is authorized and the remote ref update succeeds.
-- **When:** PR creation returns a verified failure or an indeterminate response.
-- **Expected outcome:** the publication attempt is `PARTIAL` for verified PR failure or `UNKNOWN` for indeterminate PR state; no blind ref update or second PR creation occurs.
-- **Resulting state dimensions:** publication is `UNPUBLISHED` only after confirmed PR absence, otherwise `UNKNOWN`; the remote ref effect remains recorded.
-- **Evidence implications:** preserve successful ref verification, PR request identifiers, failure or ambiguity, and reconciliation outcomes separately.
-- **Authorization implications:** recovery reuses authority only if it still covers the exact remaining action without duplicate effects; otherwise it requires a new grant.
+- **When:** PR creation returns a verified failure or an indeterminate response, and recovery later reconciles the remote ref, PR state, and any pending creation request.
+- **Expected outcome:** the original attempt is `PARTIAL` for verified PR failure or `UNKNOWN` for indeterminate PR state. If fresh authoritative reconciliation establishes remote head `C1`, authoritative PR absence, and no pending creation request, an authorized continuation creates only the PR and verifies its repository, exact head `C1`, and base without repeating the ref update. Unreliable absence is `BLOCKED`; confirmed unexpected identity or policy violation is `REFUSED`.
+- **Resulting state dimensions:** publication is `UNPUBLISHED` only after confirmed PR absence, remains `UNKNOWN` while reconciliation is incomplete, and becomes `PUBLISHED` after the PR-only continuation is verified; the remote ref effect remains recorded throughout.
+- **Evidence implications:** preserve successful ref verification, PR request identifiers, the original failure or ambiguity, reconciliation observations, and PR-only postconditions as separate historical evidence.
+- **Authorization implications:** continuation requires authority for the exact remaining PR creation and attributes; it MUST NOT imply a repeated remote-ref update. Existing authority may be reused only if it still covers that bounded non-duplicating action; otherwise a new grant is required.
 
 ### `SC-023` Unknown merge reconciled as having no integration effect
 
