@@ -17,7 +17,7 @@ FORJA Solo is the planned first workflow implementation. One developer orchestra
 - **INTEGRATE:** use a supported publication and merge strategy, then verify the resulting provider and base state.
 - **CLOSE:** retain evidence and clean only exact, known local resources under separate human authorization.
 
-Failure, partial completion, stale evidence, and unknown state are first-class outcomes. The workflow must stop rather than guess. The detailed lifecycle and authority rules are in the [development workflow](../governance/development-workflow.md); conceptual identities and recovery states are in the [architecture](../../ARCHITECTURE.md).
+Failure, partial completion, stale evidence, and unknown state are first-class outcomes. The workflow must stop rather than guess. The [core workflow contracts](../contracts/README.md) define normative lifecycle, identity, authorization, evidence, and recovery semantics. The [development workflow](../governance/development-workflow.md) governs delivery, and the [architecture](../../ARCHITECTURE.md) explains the conceptual structure.
 
 ## Capability gate
 

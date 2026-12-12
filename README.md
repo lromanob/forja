@@ -41,6 +41,7 @@ Dogfooding will begin only after the required identity, configuration-trust, val
 
 ## Documentation
 
+- [Normative core workflow contracts](docs/contracts/README.md)
 - [Architecture](ARCHITECTURE.md)
 - [Agent and contributor entry point](AGENTS.md)
 - [Roadmap and audit traceability](ROADMAP.md)
