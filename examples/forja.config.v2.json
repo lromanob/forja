@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 2,
+  "projectName": "FORJA v2 example",
+  "task": {
+    "idPattern": "^[A-Z][A-Z0-9]*-[0-9]{1,6}$",
+    "branchPrefix": "feature/"
+  },
+  "repository": {
+    "baseBranch": "main",
+    "worktreeDirectory": "../.forja-worktrees"
+  },
+  "checks": {
+    "Code": [
+      {
+        "id": "code-pwsh-version",
+        "executable": {
+          "name": "pwsh",
+          "resolution": "path"
+        },
+        "arguments": ["--version"],
+        "workingDirectory": "repositoryRoot",
+        "environment": {
+          "inherit": false,
+          "variables": []
+        }
+      }
+    ],
+    "Docs": [
+      {
+        "id": "docs-pwsh-version",
+        "executable": {
+          "name": "pwsh",
+          "resolution": "path"
+        },
+        "arguments": ["--version"],
+        "workingDirectory": "repositoryRoot",
+        "environment": {
+          "inherit": false,
+          "variables": []
+        }
+      }
+    ]
+  }
+}
