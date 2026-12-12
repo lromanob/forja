@@ -6,6 +6,8 @@ This document defines the initial conceptual architecture. It separates durable 
 
 The architecture is proposed, not certified. The repository contains normative contracts, a versioned configuration and trust component, a legacy sample configuration, and six experimental PowerShell scripts. Definitive commit-bound evidence remains deferred to FORJA-005.
 
+The initial Git and repository identity component implements explicit native Git context, bounded GitHub identity, exact ref/commit/base selection, canonical path observations, and worktree registration observations. Its supported and unsupported boundaries are documented in the [Git and repository identity model](docs/solo/git-identity.md). Publication, merge verification, cleanup, and operational dogfooding remain unavailable.
+
 ## Architectural principles
 
 FORJA is developer-led, AI-assisted, human-controlled, evidence-driven, local-first, safe by default, and incrementally adoptable. Workflow contracts are language-agnostic and independent of a particular AI provider. Explicit authorization is required at authority boundaries, and verification should be reproducible.
@@ -49,6 +51,8 @@ Humans retain authority for product decisions, scope expansion, accepting residu
 Provider-specific behavior sits behind an adapter boundary. GitHub is the first planned provider. Adapters resolve repository identity, pull-request state, exact head commits, reviews, checks, merge outcome, and remote refs without leaking provider assumptions into the workflow contract. Other providers may be added later.
 
 Local remote-tracking refs can be stale. Provider state must be refreshed or queried as required by the operation. Matching an upstream ref name does not verify the current remote branch or commit.
+
+The initial GitHub adapter uses an explicit read-only API repository target and records immutable provider ID plus canonical owner/name. Effective Git fetch and push URLs must agree on one supported GitHub.com identity. Provider writes are intentionally absent until the later publication capability establishes action-specific authorization and exact local/provider head equality.
 
 ### Configuration trust model
 
