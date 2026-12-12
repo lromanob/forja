@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-This document defines the initial conceptual architecture. It separates durable workflow concepts from the first execution technology so that a future implementation can replace PowerShell without redefining the core contracts.
+This document defines the initial conceptual architecture. It separates durable workflow concepts from the first execution technology so that a future implementation can replace PowerShell without redefining the core contracts. The [core workflow contracts](docs/contracts/README.md) are normative for lifecycle, identity, authorization, evidence, and failure semantics; this document supplies their architectural context.
 
 The architecture is proposed, not certified. The repository currently contains documentation, a sample configuration, and six experimental PowerShell scripts. Definitive evidence and configuration schemas are intentionally deferred to FORJA-005 and FORJA-003.
 
@@ -58,31 +58,18 @@ The schema, validation rules, trust provenance, inheritance, and safe command mo
 
 ## Task lifecycle
 
-The following lifecycle is illustrative; FORJA-002 owns the definitive lifecycle contract and may refine its states and transitions:
-
-1. **Proposed:** outcome, owner, scope, risks, and acceptance criteria are recorded.
-2. **Ready:** dependencies, authorization needs, and verification plan satisfy the Definition of Ready.
-3. **Started:** repository, task, branch, base commit, and worktree identities are established.
-4. **In progress:** bounded changes are made in the task context.
-5. **Verifying:** required checks run against an exact candidate commit and produce evidence.
-6. **Published for review:** a draft pull request is published only after separate human publication authorization.
-7. **In review:** diff, risks, evidence, and exact commit are reviewed; a changed candidate returns to verification.
-8. **Merge authorized:** an authorized human separately approves merge of the reviewed subject; authorization can become stale if the subject changes.
-9. **Integrated:** the authorized merge occurs, the provider confirms a supported merge outcome, and the resulting base state is verified.
-10. **Closed:** evidence is retained and local resources are safely removed or explicitly retained.
-
-Publication authorization and merge authorization are independent. Publishing a draft pull request does not authorize merge, and merge does not establish integration until the resulting state is verified.
+The [lifecycle contract](docs/contracts/lifecycle.md) defines the normative transitions. It represents task phase, readiness, candidate verification, publication, review, merge authorization, integration verification, cleanup, and operation outcome as separate dimensions. This prevents a failed validation from being interpreted as a failed task, publication from implying merge authority, a provider merge response from implying verified integration, or closure from implying cleanup.
 
 ## Failure and recovery
 
-Every transition can stop in one of four broad states:
+The [failure and recovery contract](docs/contracts/failure-and-recovery.md) defines the normative outcomes, retry rules, and preservation requirements. Architecturally, a transition can stop in one of four broad non-success states:
 
 - **Blocked:** a prerequisite, identity, authorization, or required tool is absent.
 - **Failed:** an attempted operation returned a negative or inconsistent result.
 - **Partial:** some side effects occurred before failure; recovery must inspect actual state before retrying.
 - **Unknown:** state cannot be established reliably; no mutating continuation is allowed.
 
-Recovery must be idempotent where practical, re-establish identity and current state, preserve unknown data, and avoid force operations. A partial failure must be reported explicitly rather than normalized into success. Safe cleanup requires an exact target, current human authorization, cleanliness and registration checks, and a recoverable plan where possible.
+Recovery must be idempotent where practical, re-establish identity and current state, preserve unknown data, and avoid force operations. A partial failure must be reported explicitly rather than normalized into success. Safe cleanup requires an exact target, current human authorization, cleanliness and registration checks, and a recoverable plan where possible. Normative terminology distinguishes a refused operation from a blocked prerequisite and also defines successful verified outcomes.
 
 ## Merge verification
 
@@ -92,7 +79,7 @@ Remote-tracking refs must be treated as cached observations. Closure cannot equa
 
 ## Open decisions
 
-- Definitive workflow, configuration, and evidence schemas.
+- Definitive configuration and evidence schemas and a machine-readable workflow representation.
 - Canonical repository identity across remote URL aliases, forks, and provider transfers.
 - Supported merge-verification strategies and evidence retention.
 - Command execution and configuration provenance rules.

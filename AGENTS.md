@@ -53,6 +53,7 @@ Pull requests start as drafts unless a human directs otherwise. Review must give
 
 ## References
 
+- [Core workflow contracts](docs/contracts/README.md): normative lifecycle, identity, authorization, evidence, and recovery semantics.
 - [Development workflow](docs/governance/development-workflow.md): lifecycle, approval, evidence, and cleanup.
 - [Testing strategy](docs/governance/testing-strategy.md): required test layers and isolated destructive tests.
 - [Release policy](docs/governance/release-policy.md): release gates and support claims.

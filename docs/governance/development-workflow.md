@@ -1,6 +1,6 @@
 # Development workflow
 
-This document governs task delivery. [AGENTS.md](../../AGENTS.md) is the entry point and contains the normative Definition of Ready and Definition of Done; they are not duplicated here.
+This document governs task delivery. [AGENTS.md](../../AGENTS.md) is the entry point and contains the normative Definition of Ready and Definition of Done; they are not duplicated here. The [core workflow contracts](../contracts/README.md) define the implementation-independent lifecycle, identity, authorization, evidence, and failure semantics used by this policy.
 
 ## Bootstrap exception
 
