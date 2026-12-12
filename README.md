@@ -33,7 +33,7 @@ PowerShell 7 is the preferred initial implementation target. Windows PowerShell 
 
 Repository configuration is executable trust-sensitive input because validation commands may run local processes. FORJA configuration v2 now defines strict structured commands, deterministic plan identity, read-only preview, external per-plan authorization, and guarded native invocation. See the [configuration schema and trust model](docs/solo/configuration.md). This component is not an operational workflow, authentication service, or security sandbox; FORJA-005 still owns commit-bound validation and evidence integration.
 
-The initial identity component now provides explicit Git context, bounded GitHub.com repository identity, Git-native ref and exact commit checks, pinned and fresh-authoritative base policies, and conservative path/worktree observations. See the [Git and repository identity model](docs/solo/git-identity.md). Provider writes and destructive cleanup remain disabled and assigned to later tasks.
+The initial identity component now provides explicit Git context, bounded GitHub.com repository identity, Git-native ref and replacement-disabled exact commit checks, subject-bound pinned and fresh-authoritative base policies, and conservative path/worktree observations. The legacy start mutation now fails closed while retaining preview checks. See the [Git and repository identity model](docs/solo/git-identity.md). Provider writes and destructive cleanup remain disabled and assigned to later tasks.
 
 ## Bootstrap exception
 

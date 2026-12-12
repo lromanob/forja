@@ -11,9 +11,20 @@ function Assert-ForjaNoAmbientGitOverrides {
         'GIT_ALTERNATE_OBJECT_DIRECTORIES',
         'GIT_NAMESPACE',
         'GIT_CEILING_DIRECTORIES',
-        'GIT_DISCOVERY_ACROSS_FILESYSTEM'
+        'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+        'GIT_CONFIG_COUNT',
+        'GIT_CONFIG_PARAMETERS',
+        'GIT_CONFIG_SYSTEM',
+        'GIT_CONFIG_GLOBAL',
+        'GIT_CONFIG_NOSYSTEM',
+        'GIT_SSH',
+        'GIT_SSH_COMMAND',
+        'GIT_PROXY_COMMAND',
+        'GIT_HTTP_PROXY_AUTHMETHOD',
+        'GIT_SSL_NO_VERIFY'
     )
     $present = @($overrideNames | Where-Object { -not [string]::IsNullOrWhiteSpace([System.Environment]::GetEnvironmentVariable($_)) })
+    $present += @([System.Environment]::GetEnvironmentVariables().Keys | Where-Object { [string]$_ -match '\AGIT_CONFIG_(KEY|VALUE)_[0-9]+\z' })
     if ($present.Count -gt 0) {
         throw "REFUSED: ambient Git repository overrides are not supported: $($present -join ', ')"
     }

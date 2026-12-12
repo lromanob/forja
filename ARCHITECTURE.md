@@ -6,7 +6,7 @@ This document defines the initial conceptual architecture. It separates durable 
 
 The architecture is proposed, not certified. The repository contains normative contracts, a versioned configuration and trust component, a legacy sample configuration, and six experimental PowerShell scripts. Definitive commit-bound evidence remains deferred to FORJA-005.
 
-The initial Git and repository identity component implements explicit native Git context, bounded GitHub identity, exact ref/commit/base selection, canonical path observations, and worktree registration observations. Its supported and unsupported boundaries are documented in the [Git and repository identity model](docs/solo/git-identity.md). Publication, merge verification, cleanup, and operational dogfooding remain unavailable.
+The initial Git and repository identity component implements explicit native Git context, bounded GitHub identity, replacement-disabled exact ref/commit checks, subject-bound base selection, conservative path observations, and independent registered/actual worktree observations. Its supported and unsupported boundaries are documented in the [Git and repository identity model](docs/solo/git-identity.md). Task-start mutation, publication, merge verification, cleanup, and operational dogfooding remain unavailable.
 
 ## Architectural principles
 
