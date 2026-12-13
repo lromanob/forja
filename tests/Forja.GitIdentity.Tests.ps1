@@ -94,7 +94,7 @@ BeforeAll {
             [string]$ProviderParentNameWithOwner = $null,
             [string]$Commit = $fixture.Commit,
             [datetimeoffset]$ObservedAtUtc = ([datetimeoffset]'2026-12-12T11:58:00Z'),
-            [string]$Source = 'RemoteLsRemote',
+            [string]$Source = 'GitHubApiRef',
             [bool]$Authoritative = $true,
             [bool]$Unambiguous = $true
         )
@@ -111,6 +111,7 @@ BeforeAll {
             ProviderParentId = if ([string]::IsNullOrEmpty($ProviderParentId)) { $null } else { $ProviderParentId }
             ProviderParentNameWithOwner = if ([string]::IsNullOrEmpty($ProviderParentNameWithOwner)) { $null } else { $ProviderParentNameWithOwner }
             FullReference = 'refs/heads/main'; Commit = $Commit; Unambiguous = $Unambiguous
+            ProviderRefObservation = [pscustomobject]@{ Source = 'GitHubApiRef'; FullReference = 'refs/heads/main'; Commit = $Commit; Authoritative = $Authoritative; Unambiguous = $Unambiguous; ObservedAtUtc = $ObservedAtUtc }
         }
     }
 
@@ -637,6 +638,14 @@ Describe 'GitHub remote and provider identity' {
 }
 
 Describe 'Verified base selection and freshness' {
+    BeforeEach {
+        Mock Get-ForjaGitHubProviderIdentity {
+            [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Host = 'github.com'; ProviderId = '1234'; ProviderNameWithOwner = 'example/forja-fixture'; IsFork = $false; ParentProviderId = $null; ParentNameWithOwner = $null }
+        } -ModuleName Forja.GitIdentity
+        Mock Get-ForjaGitHubRefObservation {
+            [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Source = 'GitHubApiRef'; FullReference = 'refs/heads/main'; Commit = $fixture.Commit; Authoritative = $true; Unambiguous = $true; ObservedAtUtc = [datetimeoffset]'2026-12-12T12:00:00Z' }
+        } -ModuleName Forja.GitIdentity
+    }
     It 'tests ls-remote transport against a real local bare fixture without claiming GitHub identity' {
         InModuleScope Forja.GitIdentity -Parameters @{ repositoryPath = $fixture.Repository; remoteUrl = $fixture.BareRemote } {
             param($repositoryPath, $remoteUrl)
@@ -687,6 +696,9 @@ Describe 'Verified base selection and freshness' {
                     IsFork = $false; ParentProviderId = $null; ParentNameWithOwner = $null; ObservationTimeUtc = [datetimeoffset]'2026-12-12T11:57:00Z'
                 }
             }
+            Mock Get-ForjaGitHubRefObservation {
+                [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Source = 'GitHubApiRef'; FullReference = 'refs/heads/main'; Commit = $commit; Authoritative = $true; Unambiguous = $true; ObservedAtUtc = [datetimeoffset]'2026-12-12T11:58:30Z' }
+            }
             Mock Get-ForjaRemoteReferenceTransportObservation {
                 [pscustomobject]@{
                     Outcome = 'SUCCEEDED_VERIFIED'; Source = 'RemoteLsRemote'; ObservedAtUtc = [datetimeoffset]'2026-12-12T11:58:00Z'
@@ -699,6 +711,7 @@ Describe 'Verified base selection and freshness' {
             $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
             $result.Type | Should -Be 'ForjaRemoteBaseObservation/v1'
             $result.ProviderId | Should -Be '1234'
+            $result.Source | Should -Be 'GitHubApiRef'
             $result.ProviderNameWithOwner | Should -Be 'example/forja-fixture'
             $result.LocalRepositoryRoot | Should -Be ([System.IO.Path]::GetFullPath($repositoryPath))
             Assert-MockCalled Get-ForjaGitHubProviderIdentity -Times 1 -Exactly -ParameterFilter { $ExpectedProviderId -eq '1234' }
@@ -836,6 +849,32 @@ Describe 'Verified base selection and freshness' {
 
         $result.Outcome | Should -Be 'BLOCKED'
         $result.Reason | Should -Be 'AuthoritativeObservationMissing'
+    }
+
+    It 'refuses a provider identity changed after local coordinates remain unchanged' {
+        Mock Get-ForjaGitHubProviderIdentity {
+            [pscustomobject]@{ Outcome = 'REFUSED'; Reason = 'ProviderImmutableIdentityMismatch' }
+        } -ModuleName Forja.GitIdentity
+        $observation = New-BoundBaseObservation -ObservedAtUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result = Select-ForjaVerifiedBase -RepositoryPath $fixture.Repository -ExpectedCommit $fixture.Commit -ExpectedFullReference 'refs/heads/main' -Mode CurrentAuthoritative -Observation $observation -ExpectedRemoteName origin -ExpectedProviderHost github.com -ExpectedProviderNameWithOwner 'example/forja-fixture' -ExpectedProviderId '1234' -NowUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result.Outcome | Should -Be 'REFUSED'
+        $result.Reason | Should -Be 'CurrentProviderIdentityUnavailableOrMismatched'
+    }
+
+    It 'blocks unavailable provider ref verification at consumption' {
+        Mock Get-ForjaGitHubRefObservation {
+            [pscustomobject]@{ Outcome = 'BLOCKED'; Reason = 'ProviderRefObservationUnavailable' }
+        } -ModuleName Forja.GitIdentity
+        $observation = New-BoundBaseObservation -ObservedAtUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result = Select-ForjaVerifiedBase -RepositoryPath $fixture.Repository -ExpectedCommit $fixture.Commit -ExpectedFullReference 'refs/heads/main' -Mode CurrentAuthoritative -Observation $observation -ExpectedRemoteName origin -ExpectedProviderHost github.com -ExpectedProviderNameWithOwner 'example/forja-fixture' -ExpectedProviderId '1234' -NowUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'CurrentProviderRefObservationUnavailable'
+    }
+
+    It 'accepts a matching authoritative provider ref observation' {
+        $observation = New-BoundBaseObservation -ObservedAtUtc ([datetimeoffset]'2026-12-12T12:00:00Z') -Source 'GitHubApiRef'
+        $result = Select-ForjaVerifiedBase -RepositoryPath $fixture.Repository -ExpectedCommit $fixture.Commit -ExpectedFullReference 'refs/heads/main' -Mode CurrentAuthoritative -Observation $observation -ExpectedRemoteName origin -ExpectedProviderHost github.com -ExpectedProviderNameWithOwner 'example/forja-fixture' -ExpectedProviderId '1234' -NowUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
     }
 
     It 'blocks selection when the approved commit is unavailable locally' {
@@ -984,6 +1023,14 @@ Describe 'Worktree registration and safety observations' {
             $records[0].ParseErrors | Should -Contain 'DuplicateStructuralField:HEAD'
             $records[0].Detached | Should -BeTrue
             $records[0].Branch | Should -Be 'refs/heads/main'
+        }
+    }
+
+    It 'rejects a new worktree record before the previous record was terminated' {
+        InModuleScope Forja.GitIdentity {
+            $records = @(ConvertFrom-ForjaWorktreePorcelain -Output "worktree C:/one`0HEAD 0000000000000000000000000000000000000000`0worktree C:/two`0HEAD 1111111111111111111111111111111111111111`0`0")
+            $records.Count | Should -Be 2
+            $records[0].ParseErrors | Should -Contain 'RecordDidNotTerminate'
         }
     }
 
@@ -1150,6 +1197,30 @@ Describe 'Worktree registration and safety observations' {
         $result.HasIgnoredFiles | Should -BeTrue
         $result.FileSafety | Should -Be 'BlockedByFileState'
         $result.IsSafeFileObservation | Should -BeFalse
+    }
+
+    It 'blocks modified tracked content hidden by assume-unchanged' {
+        Set-Content -LiteralPath (Join-Path $fixture.Worktree 'tracked.txt') -Value 'hidden change'
+        Invoke-FixtureGit -At $fixture.Worktree -Arguments @('update-index', '--assume-unchanged', '--', 'tracked.txt') | Out-Null
+        try {
+            $result = Get-ForjaWorktreeIdentity -RepositoryPath $fixture.Repository -ExpectedPath $fixture.Worktree -ExpectedCommit $fixture.Commit
+            $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+            $result.FileSafety | Should -Be 'BlockedByIndexState'
+            $result.IsSafeFileObservation | Should -BeFalse
+        }
+        finally { Invoke-FixtureGit -At $fixture.Worktree -Arguments @('update-index', '--no-assume-unchanged', '--', 'tracked.txt') | Out-Null }
+    }
+
+    It 'blocks modified tracked content hidden by skip-worktree' {
+        Set-Content -LiteralPath (Join-Path $fixture.Worktree 'tracked.txt') -Value 'hidden skip-worktree change'
+        Invoke-FixtureGit -At $fixture.Worktree -Arguments @('update-index', '--skip-worktree', '--', 'tracked.txt') | Out-Null
+        try {
+            $result = Get-ForjaWorktreeIdentity -RepositoryPath $fixture.Repository -ExpectedPath $fixture.Worktree -ExpectedCommit $fixture.Commit
+            $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+            $result.FileSafety | Should -Be 'BlockedByIndexState'
+            $result.IsSafeFileObservation | Should -BeFalse
+        }
+        finally { Invoke-FixtureGit -At $fixture.Worktree -Arguments @('update-index', '--no-skip-worktree', '--', 'tracked.txt') | Out-Null }
     }
 }
 

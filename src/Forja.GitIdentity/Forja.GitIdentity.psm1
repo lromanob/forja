@@ -305,8 +305,9 @@ function Resolve-ForjaPathObservation {
         }
     }
     $relative = [System.IO.Path]::GetRelativePath($root, $lexicalPath)
-    $segments = if ($relative -eq '.') { @() } else { @($relative -split '[\\/]') }
-    foreach ($segment in $segments) {
+    $segments = @(if ($relative -eq '.') { @() } else { @($relative -split '[\\/]') })
+    for ($segmentIndex = 0; $segmentIndex -lt $segments.Count; $segmentIndex++) {
+        $segment = $segments[$segmentIndex]
         $probe = Join-Path $probe $segment
         try {
             $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
@@ -325,6 +326,14 @@ function Resolve-ForjaPathObservation {
         }
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             $reparsePoints.Add($item.FullName)
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ReparsePointOrSymbolicLink' -Properties @{
+                RequestedPath = $Path; CanonicalPath = $lexicalPath; ExistingAncestor = $item.FullName; PathRoot = $root; Exists = $existing; ReparsePoints = @($reparsePoints)
+            }
+        }
+        if ($segmentIndex -lt ($segments.Count - 1) -and -not $item.PSIsContainer) {
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ExistingAncestorNotDirectory' -Properties @{
+                RequestedPath = $Path; CanonicalPath = $lexicalPath; ExistingAncestor = $item.FullName; PathRoot = $root; Exists = $false
+            }
         }
         $existingAncestor = $item.FullName
         $physicalPath = $item.FullName
@@ -880,6 +889,40 @@ function Get-ForjaRemoteReferenceTransportObservation {
     }
 }
 
+function Get-ForjaGitHubRefObservation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$ProviderIdentity,
+        [Parameter(Mandatory)][string]$FullReference,
+        [Parameter(Mandatory)][string]$WorkingDirectory
+    )
+
+    if ($ProviderIdentity -isnot [pscustomobject] -or $ProviderIdentity.Outcome -cne 'SUCCEEDED_VERIFIED' -or
+        $ProviderIdentity.Host -cne 'github.com' -or -not (Test-ForjaGitHubNameWithOwner -Value $ProviderIdentity.ProviderNameWithOwner)) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ProviderIdentityUnavailableForRefObservation' -Properties @{ Authoritative = $false; FullReference = $FullReference }
+    }
+    if ($FullReference -notmatch '\Arefs/heads/(.+)\z') {
+        return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'UnsupportedGitHubRef' -Properties @{ Authoritative = $false; FullReference = $FullReference }
+    }
+    $endpoint = 'repos/' + $ProviderIdentity.ProviderNameWithOwner + '/git/ref/heads/' + $Matches[1]
+    $invocation = Invoke-ForjaNativeProcess -FilePath 'gh' -Arguments @('api', '--hostname', 'github.com', '--method', 'GET', $endpoint) -WorkingDirectory ([System.IO.Path]::GetFullPath($WorkingDirectory)) -EnvironmentToRemove ($script:GitEnvironmentOverrides + $script:ProviderEnvironmentOverrides)
+    if ($invocation.Status -ne 'Succeeded') {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ProviderRefObservationUnavailable' -Properties @{ Authoritative = $false; FullReference = $FullReference; Invocation = $invocation; ExplicitTarget = $endpoint }
+    }
+    try { $response = ConvertFrom-Json -InputObject $invocation.StandardOutput -NoEnumerate -ErrorAction Stop }
+    catch { return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint } }
+    if ($response -isnot [pscustomobject] -or $response -is [array] -or
+        @($response.PSObject.Properties.Name) -notcontains 'ref' -or @($response.PSObject.Properties.Name) -notcontains 'object' -or
+        $response.object -isnot [pscustomobject] -or @($response.object.PSObject.Properties.Name) -notcontains 'sha' -or @($response.object.PSObject.Properties.Name) -notcontains 'type' -or
+        $response.ref -cne $FullReference -or $response.object.type -cne 'commit' -or $response.object.sha -cnotmatch '\A[0-9A-Fa-f]{40}\z') {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint }
+    }
+    New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'ProviderRefObserved' -Properties @{
+        Source = 'GitHubApiRef'; Authoritative = $true; ObservedAtUtc = $invocation.ObservationTimeUtc; FullReference = $FullReference
+        Commit = $response.object.sha.ToLowerInvariant(); Unambiguous = $true; ExplicitTarget = $endpoint; Invocation = $invocation
+    }
+}
+
 function Get-ForjaRemoteBaseObservation {
     [CmdletBinding()]
     param(
@@ -900,19 +943,30 @@ function Get-ForjaRemoteBaseObservation {
     if ($provider.Outcome -ne 'SUCCEEDED_VERIFIED') {
         return New-ForjaIdentityResult -Outcome $provider.Outcome -Reason 'ProviderIdentityUnavailableOrMismatched' -Properties @{ Authoritative = $false; FullReference = $FullReference; Remote = $remote; Provider = $provider }
     }
+    $providerRef = Get-ForjaGitHubRefObservation -ProviderIdentity $provider -FullReference $FullReference -WorkingDirectory $remote.Repository.RepositoryRoot
+    if ($providerRef.Outcome -ne 'SUCCEEDED_VERIFIED') {
+        return New-ForjaIdentityResult -Outcome $providerRef.Outcome -Reason $providerRef.Reason -Properties @{
+            Authoritative = $false; FullReference = $FullReference; Remote = $remote; Provider = $provider; ProviderRef = $providerRef
+        }
+    }
     $transport = Get-ForjaRemoteReferenceTransportObservation -RepositoryPath $remote.Repository.RepositoryRoot -RemoteUrl $remote.Fetch.Url -FullReference $FullReference
     if ($transport.Outcome -ne 'SUCCEEDED_VERIFIED') {
         return New-ForjaIdentityResult -Outcome $transport.Outcome -Reason $transport.Reason -Properties @{
             Authoritative = $false; FullReference = $FullReference; Remote = $remote; Provider = $provider; Transport = $transport
         }
     }
+    if (-not [string]::Equals($transport.Commit, $providerRef.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'ProviderAndTransportCommitMismatch' -Properties @{
+            Authoritative = $false; FullReference = $FullReference; ProviderRef = $providerRef; Transport = $transport; Remote = $remote; Provider = $provider
+        }
+    }
 
     New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'AuthoritativeRemoteBaseObserved' -Properties @{
         Type                       = 'ForjaRemoteBaseObservation/v1'
         Disclosure                 = 'LocalSensitive'
-        Source                     = 'RemoteLsRemote'
+        Source                     = 'GitHubApiRef'
         Authoritative              = $true
-        ObservedAtUtc              = $transport.ObservedAtUtc
+        ObservedAtUtc              = $providerRef.ObservedAtUtc
         LocalRepositoryRoot        = $remote.Repository.RepositoryRoot
         GitCommonDirectory         = $remote.Repository.GitCommonDirectory
         ObjectFormat               = $remote.Repository.ObjectFormat
@@ -926,10 +980,11 @@ function Get-ForjaRemoteBaseObservation {
         ProviderParentId           = $provider.ParentProviderId
         ProviderParentNameWithOwner = $provider.ParentNameWithOwner
         FullReference              = $transport.FullReference
-        Commit                     = $transport.Commit
+        Commit                     = $providerRef.Commit
         Unambiguous                = $true
         RemoteObservation          = $remote
         ProviderObservation        = $provider
+        ProviderRefObservation     = $providerRef
         TransportObservation       = $transport
     }
 }
@@ -982,7 +1037,7 @@ function Select-ForjaVerifiedBase {
     $requiredProperties = @(
         'Outcome', 'Type', 'Source', 'Authoritative', 'ObservedAtUtc', 'LocalRepositoryRoot', 'GitCommonDirectory', 'ObjectFormat',
         'RemoteName', 'RemoteFetchUrl', 'RemotePushUrl', 'ProviderHost', 'ProviderNameWithOwner', 'ProviderId', 'ProviderIsFork', 'ProviderParentId', 'ProviderParentNameWithOwner',
-        'FullReference', 'Commit', 'Unambiguous'
+        'FullReference', 'Commit', 'Unambiguous', 'ProviderRefObservation'
     )
     foreach ($property in $requiredProperties) {
         if ($Observation.PSObject.Properties.Name -cnotcontains $property) {
@@ -1009,8 +1064,14 @@ function Select-ForjaVerifiedBase {
     elseif ($null -ne $Observation.ProviderParentId -or $null -ne $Observation.ProviderParentNameWithOwner) {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'UnexpectedAuthoritativeParentIdentity' -Properties @{ SelectedCommit = $null; Observation = $Observation }
     }
-    if ($Observation.Source -cne 'RemoteLsRemote') {
+    if ($Observation.Source -cne 'GitHubApiRef') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'UnsupportedObservationSource' -Properties @{ SelectedCommit = $null; Observation = $Observation }
+    }
+    if ($Observation.ProviderRefObservation -isnot [pscustomobject] -or $Observation.ProviderRefObservation.Source -cne 'GitHubApiRef' -or
+        $Observation.ProviderRefObservation.FullReference -cne $ExpectedFullReference -or
+        $Observation.ProviderRefObservation.Commit -cnotmatch '\A[0-9A-Fa-f]{40}\z' -or
+        -not [string]::Equals($Observation.ProviderRefObservation.Commit, $Observation.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'AuthoritativeProviderRefObservationMalformed' -Properties @{ SelectedCommit = $null; Observation = $Observation }
     }
     if ($Observation.ObservedAtUtc -isnot [datetimeoffset]) {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ObservationTimeMalformed' -Properties @{ SelectedCommit = $null; Observation = $Observation }
@@ -1029,6 +1090,14 @@ function Select-ForjaVerifiedBase {
     if ($currentRemote.Outcome -ne 'SUCCEEDED_VERIFIED') {
         return New-ForjaIdentityResult -Outcome $currentRemote.Outcome -Reason 'CurrentRemoteIdentityUnavailable' -Properties @{ SelectedCommit = $null; CurrentRemote = $currentRemote }
     }
+    $currentProvider = Get-ForjaGitHubProviderIdentity -RemoteIdentity $currentRemote -ExpectedProviderId $ExpectedProviderId -WorkingDirectory $currentRemote.Repository.RepositoryRoot
+    if ($currentProvider.Outcome -ne 'SUCCEEDED_VERIFIED') {
+        return New-ForjaIdentityResult -Outcome $currentProvider.Outcome -Reason 'CurrentProviderIdentityUnavailableOrMismatched' -Properties @{ SelectedCommit = $null; CurrentRemote = $currentRemote; CurrentProvider = $currentProvider }
+    }
+    $currentProviderRef = Get-ForjaGitHubRefObservation -ProviderIdentity $currentProvider -FullReference $ExpectedFullReference -WorkingDirectory $currentRemote.Repository.RepositoryRoot
+    if ($currentProviderRef.Outcome -ne 'SUCCEEDED_VERIFIED') {
+        return New-ForjaIdentityResult -Outcome $currentProviderRef.Outcome -Reason 'CurrentProviderRefObservationUnavailable' -Properties @{ SelectedCommit = $null; CurrentProviderRef = $currentProviderRef }
+    }
     $subjectMismatches = @()
     if ($Observation.LocalRepositoryRoot -cne $commit.Repository.RepositoryRoot) { $subjectMismatches += 'LocalRepositoryRoot' }
     if ($Observation.GitCommonDirectory -cne $commit.Repository.GitCommonDirectory) { $subjectMismatches += 'GitCommonDirectory' }
@@ -1039,11 +1108,15 @@ function Select-ForjaVerifiedBase {
     if (-not [string]::Equals($Observation.ProviderNameWithOwner, $ExpectedProviderNameWithOwner, [System.StringComparison]::OrdinalIgnoreCase) -or
         -not [string]::Equals($currentRemote.NameWithOwner, $ExpectedProviderNameWithOwner, [System.StringComparison]::OrdinalIgnoreCase)) { $subjectMismatches += 'ProviderNameWithOwner' }
     if ($Observation.ProviderId -cne $ExpectedProviderId) { $subjectMismatches += 'ProviderId' }
+    if ($currentProvider.ProviderId -cne $Observation.ProviderId) { $subjectMismatches += 'ProviderIdAtConsumption' }
     if ($subjectMismatches.Count -gt 0) {
         return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'AuthoritativeObservationSubjectMismatch' -Properties @{ SelectedCommit = $null; Mismatches = $subjectMismatches; Observation = $Observation; CurrentRemote = $currentRemote }
     }
     if (-not [string]::Equals($Observation.Commit, $commit.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
         return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'ObservedBaseCommitMismatch' -Properties @{ SelectedCommit = $null; Observation = $Observation; ExpectedCommit = $commit.Commit }
+    }
+    if ($currentProviderRef.FullReference -cne $ExpectedFullReference -or -not [string]::Equals($currentProviderRef.Commit, $Observation.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'ProviderRefObservationMismatch' -Properties @{ SelectedCommit = $null; Observation = $Observation; CurrentProviderRef = $currentProviderRef }
     }
     New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'CurrentAuthoritativeCommitSelected' -Properties @{
         SelectedCommit         = $commit.Commit
@@ -1080,6 +1153,7 @@ function ConvertFrom-ForjaWorktreePorcelain {
         }
         if ($name -eq 'worktree') {
             if ($null -ne $current) {
+                $current.ParseErrors.Add('RecordDidNotTerminate')
                 $records.Add([pscustomobject]$current)
             }
             $current = [ordered]@{
@@ -1128,6 +1202,27 @@ function ConvertFrom-ForjaWorktreePorcelain {
         $records.Add([pscustomobject]$current)
     }
     return @($records)
+}
+
+function Get-ForjaIndexFlagObservation {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RepositoryPath)
+
+    $invocation = Invoke-ForjaGit -RepositoryPath $RepositoryPath -Arguments @('ls-files', '-v', '-z', '--cached')
+    if ($invocation.Status -ne 'Succeeded') {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'IndexFlagObservationUnavailable' -Properties @{ Invocation = $invocation; Flags = @() }
+    }
+    $flags = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in ($invocation.StandardOutput -split "`0" | Where-Object { $_.Length -gt 0 })) {
+        if ($entry.Length -lt 3 -or $entry[1] -cne ' ') {
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedIndexFlagObservation' -Properties @{ Invocation = $invocation; Flags = @() }
+        }
+        $flag = [string]$entry[0]
+        if ($flag -ceq 'S' -or $flag -cmatch '[a-z]') {
+            $flags.Add([pscustomobject]@{ Flag = $flag; Path = $entry.Substring(2) })
+        }
+    }
+    New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'IndexFlagsObserved' -Properties @{ Invocation = $invocation; Flags = @($flags) }
 }
 
 function Get-ForjaWorktreeRegistrations {
@@ -1269,7 +1364,8 @@ function Get-ForjaWorktreeIdentity {
 
     $status = Invoke-ForjaGit -RepositoryPath $expectedPathObservation.CanonicalPath -Arguments @('status', '--porcelain=v1', '-z', '--untracked-files=all')
     $ignored = Invoke-ForjaGit -RepositoryPath $expectedPathObservation.CanonicalPath -Arguments @('ls-files', '--others', '--ignored', '--exclude-standard', '-z')
-    if ($status.Status -ne 'Succeeded' -or $ignored.Status -ne 'Succeeded') {
+    $indexFlags = Get-ForjaIndexFlagObservation -RepositoryPath $expectedPathObservation.CanonicalPath
+    if ($status.Status -ne 'Succeeded' -or $ignored.Status -ne 'Succeeded' -or $indexFlags.Outcome -ne 'SUCCEEDED_VERIFIED') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'WorktreeFileStateUnavailable' -Properties @{ IdentityMatches = $true; Record = $record; StatusInvocation = $status; IgnoredInvocation = $ignored }
     }
     $entries = @($status.StandardOutput -split "`0" | Where-Object { -not [string]::IsNullOrEmpty($_) })
@@ -1282,17 +1378,20 @@ function Get-ForjaWorktreeIdentity {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'WorktreeRegistrationRecheckUnavailable' -Properties @{ IdentityMatches = $false; InitialRecord = $record; RegistrationRecheck = $registrationRecheck }
     }
     $recheckedMatches = @($registrationRecheck.Records | Where-Object {
-        try { [System.IO.Path]::GetFullPath($_.Path).TrimEnd('\', '/') -ceq $expectedPathObservation.CanonicalPath.TrimEnd('\', '/') } catch { $false }
+        try { [string]::Equals([System.IO.Path]::GetFullPath($_.Path).TrimEnd('\', '/'), $expectedPathObservation.CanonicalPath.TrimEnd('\', '/'), $comparison) } catch { $false }
     })
     if ($recheckedMatches.Count -ne 1) {
         return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'WorktreeRegistrationChangedDuringObservation' -Properties @{ IdentityMatches = $false; InitialRecord = $record; RegistrationRecheck = $registrationRecheck }
     }
     $rechecked = $recheckedMatches[0]
+    if ($rechecked.ParseErrors.Count -gt 0 -or $rechecked.UnknownFields.Count -gt 0) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedWorktreeRegistrationDuringObservation' -Properties @{ IdentityMatches = $false; InitialRecord = $record; RecheckedRecord = $rechecked }
+    }
     if ($rechecked.Head -cne $record.Head -or $rechecked.Branch -cne $record.Branch -or $rechecked.Detached -ne $record.Detached -or $rechecked.Locked -ne $record.Locked -or $rechecked.Prunable -ne $record.Prunable) {
         return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'WorktreeRegistrationChangedDuringObservation' -Properties @{ IdentityMatches = $false; InitialRecord = $record; RecheckedRecord = $rechecked }
     }
 
-    $isSafeFileObservation = ($tracked.Count -eq 0 -and $untracked.Count -eq 0 -and $ignoredEntries.Count -eq 0)
+    $isSafeFileObservation = ($tracked.Count -eq 0 -and $untracked.Count -eq 0 -and $ignoredEntries.Count -eq 0 -and $indexFlags.Flags.Count -eq 0)
     New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'WorktreeIdentityObserved' -Properties @{
         Disclosure            = 'LocalSensitive'
         IdentityMatches       = $true
@@ -1305,10 +1404,11 @@ function Get-ForjaWorktreeIdentity {
         TrackedChanges        = $tracked
         UntrackedFiles        = $untracked
         IgnoredFiles          = $ignoredEntries
+        IndexFlags            = @($indexFlags.Flags)
         IsCleanTracked        = ($tracked.Count -eq 0)
         HasUntrackedFiles     = ($untracked.Count -gt 0)
         HasIgnoredFiles       = ($ignoredEntries.Count -gt 0)
-        FileSafety            = if ($isSafeFileObservation) { 'CleanIncludingIgnored' } else { 'BlockedByFileState' }
+        FileSafety            = if ($isSafeFileObservation) { 'CleanIncludingIgnored' } elseif ($indexFlags.Flags.Count -gt 0) { 'BlockedByIndexState' } else { 'BlockedByFileState' }
         IsSafeFileObservation = $isSafeFileObservation
         ObservationTimeUtc    = [datetimeoffset]::UtcNow
     }

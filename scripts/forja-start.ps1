@@ -30,5 +30,5 @@ Write-Host "Base ref policy: $baseRef"
 Write-Host "Exact pinned base: $($selection.SelectedCommit)"
 Write-Host 'The pinned selection does not claim that a remote base ref is current.'
 Write-Host "Worktree: $target"
-if (-not $Apply) {Write-Host 'PREVIEW ONLY. Re-run with -Apply.';return}
+if (-not $Apply) {Write-Host 'PREVIEW ONLY. Task-start mutation is disabled; no supported apply mode exists.';return}
 throw 'BLOCKED: legacy task-start mutation is disabled. The reusable preview and pinned-base checks do not constitute a fully verified task-start workflow.'
