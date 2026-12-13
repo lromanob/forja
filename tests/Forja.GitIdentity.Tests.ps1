@@ -637,6 +637,72 @@ Describe 'GitHub remote and provider identity' {
     }
 }
 
+Describe 'GitHub ref observation validation' {
+    It 'observes a supported branch through the real ref helper and explicit API target' {
+        InModuleScope Forja.GitIdentity -Parameters @{ workingDirectory = $fixture.NonRepository; commit = $fixture.Commit } {
+            param($workingDirectory, $commit)
+            Mock Invoke-ForjaNativeProcess {
+                if ($FilePath -eq 'git') {
+                    return [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = ''; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+                }
+                [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = "{`"ref`":`"refs/heads/feature/one`",`"object`":{`"type`":`"commit`",`"sha`":`"$commit`"}}"; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+            }
+            $provider = [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Host = 'github.com'; ProviderNameWithOwner = 'example/forja-fixture' }
+
+            $result = Get-ForjaGitHubRefObservation -ProviderIdentity $provider -FullReference 'refs/heads/feature/one' -WorkingDirectory $workingDirectory
+
+            $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+            $result.Commit | Should -Be $commit
+            Assert-MockCalled Invoke-ForjaNativeProcess -Times 1 -Exactly -ParameterFilter { $FilePath -eq 'gh' -and $Arguments[-1] -eq 'repos/example/forja-fixture/git/ref/heads/feature/one' }
+        }
+    }
+
+    It 'refuses URI-sensitive and placeholder-containing refs before the API call' -ForEach @(
+        @{ Reference = 'refs/heads/feature%2Fone' }
+        @{ Reference = 'refs/heads/{owner}/main' }
+        @{ Reference = 'refs/heads/feature?fragment' }
+    ) {
+        InModuleScope Forja.GitIdentity -Parameters @{ workingDirectory = $fixture.NonRepository; reference = $Reference } {
+            param($workingDirectory, $reference)
+            Mock Invoke-ForjaNativeProcess {
+                if ($FilePath -eq 'git') {
+                    return [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = ''; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+                }
+                throw 'GitHub API must not be invoked for an unsupported endpoint path.'
+            }
+            $provider = [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Host = 'github.com'; ProviderNameWithOwner = 'example/forja-fixture' }
+
+            $result = Get-ForjaGitHubRefObservation -ProviderIdentity $provider -FullReference $reference -WorkingDirectory $workingDirectory
+
+            $result.Outcome | Should -Be 'REFUSED'
+            $result.Reason | Should -Be 'UnsupportedGitHubRefPath'
+            Assert-MockCalled Invoke-ForjaNativeProcess -Times 0 -Exactly -ParameterFilter { $FilePath -eq 'gh' }
+        }
+    }
+
+    It 'blocks malformed or scalar-invalid ref responses' -ForEach @(
+        @{ Json = '{"ref":["refs/heads/main"],"object":{"type":"commit","sha":"0000000000000000000000000000000000000000"}}' }
+        @{ Json = '{"ref":"refs/heads/main","object":{"type":"commit"}}' }
+        @{ Json = '{"ref":"refs/heads/main","object":{"type":["commit"],"sha":"0000000000000000000000000000000000000000"}}' }
+    ) {
+        InModuleScope Forja.GitIdentity -Parameters @{ workingDirectory = $fixture.NonRepository; json = $Json } {
+            param($workingDirectory, $json)
+            Mock Invoke-ForjaNativeProcess {
+                if ($FilePath -eq 'git') {
+                    return [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = ''; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+                }
+                [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = $json; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+            }
+            $provider = [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED'; Host = 'github.com'; ProviderNameWithOwner = 'example/forja-fixture' }
+
+            $result = Get-ForjaGitHubRefObservation -ProviderIdentity $provider -FullReference 'refs/heads/main' -WorkingDirectory $workingDirectory
+
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'MalformedProviderRefResponse'
+        }
+    }
+}
+
 Describe 'Verified base selection and freshness' {
     BeforeEach {
         Mock Get-ForjaGitHubProviderIdentity {
@@ -877,6 +943,14 @@ Describe 'Verified base selection and freshness' {
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
     }
 
+    It 'blocks a provider ref observation with missing nested properties' {
+        $observation = New-BoundBaseObservation -ObservedAtUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $observation.ProviderRefObservation.PSObject.Properties.Remove('Commit')
+        $result = Select-ForjaVerifiedBase -RepositoryPath $fixture.Repository -ExpectedCommit $fixture.Commit -ExpectedFullReference 'refs/heads/main' -Mode CurrentAuthoritative -Observation $observation -ExpectedRemoteName origin -ExpectedProviderHost github.com -ExpectedProviderNameWithOwner 'example/forja-fixture' -ExpectedProviderId '1234' -NowUtc ([datetimeoffset]'2026-12-12T12:00:00Z')
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'AuthoritativeProviderRefObservationMalformed:Commit'
+    }
+
     It 'blocks selection when the approved commit is unavailable locally' {
         $result = Select-ForjaVerifiedBase -RepositoryPath $fixture.Repository -ExpectedCommit ('0' * 40) -ExpectedFullReference 'refs/heads/main' -Mode Pinned
 
@@ -957,6 +1031,15 @@ Describe 'Canonical path safety primitives' {
         $result.Reason | Should -Be 'TraversalSegmentRejected'
     }
 
+    It 'blocks a non-directory existing ancestor' {
+        $file = Join-Path $fixture.Root 'ancestor-file'
+        Set-Content -LiteralPath $file -Value 'not a directory'
+        $result = Resolve-ForjaPathObservation -Path (Join-Path $file 'child')
+
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'ExistingAncestorNotDirectory'
+    }
+
     It 'refuses to use a filesystem root as a safety parent' {
         $root = [System.IO.Path]::GetPathRoot($fixture.Root)
         $result = Test-ForjaPathContainment -ParentPath $root -CandidatePath $fixture.Root
@@ -993,9 +1076,64 @@ Describe 'Canonical path safety primitives' {
             $result.Reason | Should -Be 'PathRootUnavailable'
         }
     }
+
+    It 'blocks a filesystem root observed as a reparse point' {
+        InModuleScope Forja.GitIdentity -Parameters @{ path = $fixture.Repository } {
+            param($path)
+            $root = [System.IO.Path]::GetPathRoot($path)
+            Mock Get-Item {
+                [pscustomobject]@{ FullName = $root; Attributes = [System.IO.FileAttributes]::ReparsePoint; PSIsContainer = $true }
+            }
+
+            $result = Resolve-ForjaPathObservation -Path $path
+
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'ReparsePointOrSymbolicLink'
+            $result.ExistingAncestor | Should -Be $root
+        }
+    }
 }
 
 Describe 'Worktree registration and safety observations' {
+    It 'accepts a genuinely empty index flag observation' {
+        InModuleScope Forja.GitIdentity {
+            Mock Invoke-ForjaGit {
+                [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = ''; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+            }
+
+            $result = Get-ForjaIndexFlagObservation -RepositoryPath 'C:\fixture'
+
+            $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+            $result.Flags.Count | Should -Be 0
+        }
+    }
+
+    It 'blocks an index observation without NUL termination' {
+        InModuleScope Forja.GitIdentity {
+            Mock Invoke-ForjaGit {
+                [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = 'H tracked.txt'; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+            }
+
+            $result = Get-ForjaIndexFlagObservation -RepositoryPath 'C:\fixture'
+
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'MalformedIndexFlagObservation'
+        }
+    }
+
+    It 'blocks an unknown index entry tag' {
+        InModuleScope Forja.GitIdentity {
+            Mock Invoke-ForjaGit {
+                [pscustomobject]@{ Status = 'Succeeded'; ExitCode = 0; StandardOutput = "Z tracked.txt`0"; StandardError = ''; ObservationTimeUtc = [datetimeoffset]::UtcNow }
+            }
+
+            $result = Get-ForjaIndexFlagObservation -RepositoryPath 'C:\fixture'
+
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'MalformedIndexFlagObservation'
+        }
+    }
+
     It 'parses multiple NUL-delimited worktree records including paths with spaces' {
         $result = Get-ForjaWorktreeRegistrations -RepositoryPath $fixture.Repository
 

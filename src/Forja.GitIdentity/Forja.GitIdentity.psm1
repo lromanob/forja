@@ -294,6 +294,9 @@ function Resolve-ForjaPathObservation {
         $physicalPath = $rootItem.FullName
         if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             $reparsePoints.Add($rootItem.FullName)
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ReparsePointOrSymbolicLink' -Properties @{
+                RequestedPath = $Path; CanonicalPath = $lexicalPath; ExistingAncestor = $rootItem.FullName; PathRoot = $root; Exists = $existing; ReparsePoints = @($reparsePoints)
+            }
         }
     }
     catch {
@@ -362,7 +365,7 @@ function Resolve-ForjaPathObservation {
         PathRoot          = $root
         Exists            = $existing
         PhysicalPath      = if ($existing) { $physicalPath } else { $null }
-        PhysicalIdentityVerified = $existing
+        ExistingPathAndAncestorsInspected = $existing
         ReparsePoints     = @()
         Comparison        = 'OrdinalConservative'
         PhysicalScope     = if ($existing) { 'ExistingPathAndAncestors' } else { 'ExistingAncestorOnly' }
@@ -405,7 +408,7 @@ function Test-ForjaPathContainment {
         Parent      = $parent
         Candidate   = $candidate
         IsContained = $contained
-        ContainmentKind = if ($contained -and $parent.PhysicalIdentityVerified -and $candidate.PhysicalIdentityVerified) { 'PhysicalExistingPaths' } elseif ($contained) { 'LexicalBelowVerifiedAncestor' } else { 'None' }
+        ContainmentKind = if ($contained -and $parent.ExistingPathAndAncestorsInspected -and $candidate.ExistingPathAndAncestorsInspected) { 'ExistingPathsAndAncestorsInspected' } elseif ($contained) { 'LexicalBelowInspectedAncestor' } else { 'None' }
     }
 }
 
@@ -901,20 +904,34 @@ function Get-ForjaGitHubRefObservation {
         $ProviderIdentity.Host -cne 'github.com' -or -not (Test-ForjaGitHubNameWithOwner -Value $ProviderIdentity.ProviderNameWithOwner)) {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ProviderIdentityUnavailableForRefObservation' -Properties @{ Authoritative = $false; FullReference = $FullReference }
     }
-    if ($FullReference -notmatch '\Arefs/heads/(.+)\z') {
-        return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'UnsupportedGitHubRef' -Properties @{ Authoritative = $false; FullReference = $FullReference }
+    $referenceValidation = Test-ForjaGitReferenceName -RepositoryPath $WorkingDirectory -Name $FullReference -Kind FullRef
+    if (-not $referenceValidation.IsValid) {
+        return New-ForjaIdentityResult -Outcome $referenceValidation.Outcome -Reason 'UnsupportedGitHubRef' -Properties @{ Authoritative = $false; FullReference = $FullReference; ReferenceValidation = $referenceValidation }
     }
-    $endpoint = 'repos/' + $ProviderIdentity.ProviderNameWithOwner + '/git/ref/heads/' + $Matches[1]
+    # GitHub ref endpoints support only this URI-safe subset here: ASCII branch names with letters, digits, dot, underscore, hyphen, and slash.
+    if ($FullReference -notmatch '\Arefs/heads/([A-Za-z0-9._/-]+)\z') {
+        return New-ForjaIdentityResult -Outcome 'REFUSED' -Reason 'UnsupportedGitHubRefPath' -Properties @{ Authoritative = $false; FullReference = $FullReference; ReferenceValidation = $referenceValidation }
+    }
+    $branchName = $Matches[1]
+    $endpoint = 'repos/' + $ProviderIdentity.ProviderNameWithOwner + '/git/ref/heads/' + $branchName
     $invocation = Invoke-ForjaNativeProcess -FilePath 'gh' -Arguments @('api', '--hostname', 'github.com', '--method', 'GET', $endpoint) -WorkingDirectory ([System.IO.Path]::GetFullPath($WorkingDirectory)) -EnvironmentToRemove ($script:GitEnvironmentOverrides + $script:ProviderEnvironmentOverrides)
     if ($invocation.Status -ne 'Succeeded') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'ProviderRefObservationUnavailable' -Properties @{ Authoritative = $false; FullReference = $FullReference; Invocation = $invocation; ExplicitTarget = $endpoint }
     }
     try { $response = ConvertFrom-Json -InputObject $invocation.StandardOutput -NoEnumerate -ErrorAction Stop }
     catch { return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint } }
-    if ($response -isnot [pscustomobject] -or $response -is [array] -or
-        @($response.PSObject.Properties.Name) -notcontains 'ref' -or @($response.PSObject.Properties.Name) -notcontains 'object' -or
-        $response.object -isnot [pscustomobject] -or @($response.object.PSObject.Properties.Name) -notcontains 'sha' -or @($response.object.PSObject.Properties.Name) -notcontains 'type' -or
-        $response.ref -cne $FullReference -or $response.object.type -cne 'commit' -or $response.object.sha -cnotmatch '\A[0-9A-Fa-f]{40}\z') {
+    if ($response -isnot [pscustomobject] -or $response -is [array]) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint }
+    }
+    $responseProperties = @($response.PSObject.Properties.Name)
+    if ($responseProperties -notcontains 'ref' -or $responseProperties -notcontains 'object' -or $response.ref -isnot [string] -or
+        $response.object -isnot [pscustomobject] -or $response.object -is [array]) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint }
+    }
+    $objectProperties = @($response.object.PSObject.Properties.Name)
+    if ($objectProperties -notcontains 'sha' -or $objectProperties -notcontains 'type' -or $response.object.type -isnot [string] -or
+        $response.object.sha -isnot [string] -or $response.ref -cne $FullReference -or $response.object.type -cne 'commit' -or
+        $response.object.sha -cnotmatch '\A[0-9A-Fa-f]{40}\z') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedProviderRefResponse' -Properties @{ Authoritative = $false; FullReference = $FullReference; ExplicitTarget = $endpoint }
     }
     New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'ProviderRefObserved' -Properties @{
@@ -1067,10 +1084,25 @@ function Select-ForjaVerifiedBase {
     if ($Observation.Source -cne 'GitHubApiRef') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'UnsupportedObservationSource' -Properties @{ SelectedCommit = $null; Observation = $Observation }
     }
-    if ($Observation.ProviderRefObservation -isnot [pscustomobject] -or $Observation.ProviderRefObservation.Source -cne 'GitHubApiRef' -or
-        $Observation.ProviderRefObservation.FullReference -cne $ExpectedFullReference -or
-        $Observation.ProviderRefObservation.Commit -cnotmatch '\A[0-9A-Fa-f]{40}\z' -or
-        -not [string]::Equals($Observation.ProviderRefObservation.Commit, $Observation.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $providerRef = $Observation.ProviderRefObservation
+    if ($providerRef -isnot [pscustomobject] -or $providerRef -is [array]) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'AuthoritativeProviderRefObservationMalformed' -Properties @{ SelectedCommit = $null; Observation = $Observation }
+    }
+    $providerRefProperties = @($providerRef.PSObject.Properties.Name)
+    foreach ($property in @('Source', 'Authoritative', 'ObservedAtUtc', 'FullReference', 'Commit', 'Unambiguous')) {
+        if ($providerRefProperties -notcontains $property) {
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason "AuthoritativeProviderRefObservationMalformed:$property" -Properties @{ SelectedCommit = $null; Observation = $Observation }
+        }
+    }
+    foreach ($property in @('Source', 'FullReference', 'Commit')) {
+        if ($providerRef.$property -isnot [string]) {
+            return New-ForjaIdentityResult -Outcome "BLOCKED" -Reason "AuthoritativeProviderRefObservationMalformed:$property" -Properties @{ SelectedCommit = $null; Observation = $Observation }
+        }
+    }
+    if ($providerRef.Authoritative -isnot [bool] -or $providerRef.Unambiguous -isnot [bool] -or $providerRef.ObservedAtUtc -isnot [datetimeoffset] -or
+        -not $providerRef.Authoritative -or -not $providerRef.Unambiguous -or $providerRef.Source -cne 'GitHubApiRef' -or
+        $providerRef.FullReference -cne $ExpectedFullReference -or $providerRef.Commit -cnotmatch '\A[0-9A-Fa-f]{40}\z' -or
+        -not [string]::Equals($providerRef.Commit, $Observation.Commit, [System.StringComparison]::OrdinalIgnoreCase)) {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'AuthoritativeProviderRefObservationMalformed' -Properties @{ SelectedCommit = $null; Observation = $Observation }
     }
     if ($Observation.ObservedAtUtc -isnot [datetimeoffset]) {
@@ -1212,13 +1244,26 @@ function Get-ForjaIndexFlagObservation {
     if ($invocation.Status -ne 'Succeeded') {
         return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'IndexFlagObservationUnavailable' -Properties @{ Invocation = $invocation; Flags = @() }
     }
+    if ($invocation.StandardOutput -isnot [string]) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedIndexFlagObservation' -Properties @{ Invocation = $invocation; Flags = @() }
+    }
+    if ($invocation.StandardOutput.Length -eq 0) {
+        return New-ForjaIdentityResult -Outcome 'SUCCEEDED_VERIFIED' -Reason 'IndexFlagsObserved' -Properties @{ Invocation = $invocation; Flags = @() }
+    }
+    if (-not $invocation.StandardOutput.EndsWith("`0", [System.StringComparison]::Ordinal)) {
+        return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedIndexFlagObservation' -Properties @{ Invocation = $invocation; Flags = @() }
+    }
     $flags = [System.Collections.Generic.List[object]]::new()
-    foreach ($entry in ($invocation.StandardOutput -split "`0" | Where-Object { $_.Length -gt 0 })) {
+    $entriesOutput = $invocation.StandardOutput.Substring(0, $invocation.StandardOutput.Length - 1)
+    foreach ($entry in ($entriesOutput -split "`0")) {
         if ($entry.Length -lt 3 -or $entry[1] -cne ' ') {
             return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedIndexFlagObservation' -Properties @{ Invocation = $invocation; Flags = @() }
         }
         $flag = [string]$entry[0]
-        if ($flag -ceq 'S' -or $flag -cmatch '[a-z]') {
+        if (@('H', 'h', 'S', 's', 'M', 'm', 'R', 'r', 'C', 'c', 'K', 'k') -notcontains $flag -or [string]::IsNullOrEmpty($entry.Substring(2))) {
+            return New-ForjaIdentityResult -Outcome 'BLOCKED' -Reason 'MalformedIndexFlagObservation' -Properties @{ Invocation = $invocation; Flags = @() }
+        }
+        if ($flag -ceq 'S' -or $flag -ceq 's' -or $flag -ceq 'h') {
             $flags.Add([pscustomobject]@{ Flag = $flag; Path = $entry.Substring(2) })
         }
     }
