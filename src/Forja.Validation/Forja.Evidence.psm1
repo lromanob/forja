@@ -115,9 +115,9 @@ function Assert-ForjaEvidenceObservation {
     }
     Assert-ForjaEvidenceKeys -Object $Observation.repository -Allowed @('status', 'repositoryRoot', 'commonGitDirectory', 'objectFormat') -Required @('status', 'repositoryRoot', 'commonGitDirectory', 'objectFormat') -Path "$Path.repository"
     Assert-ForjaEvidenceString $Observation.repository.status "$Path.repository.status" 32
-    Assert-ForjaEvidenceString $Observation.repository.repositoryRoot "$Path.repository.repositoryRoot" 4096
-    Assert-ForjaEvidenceString $Observation.repository.commonGitDirectory "$Path.repository.commonGitDirectory" 4096
-    Assert-ForjaEvidenceString $Observation.repository.objectFormat "$Path.repository.objectFormat" 16
+    Assert-ForjaEvidenceString $Observation.repository.repositoryRoot "$Path.repository.repositoryRoot" 4096 -AllowEmpty
+    Assert-ForjaEvidenceString $Observation.repository.commonGitDirectory "$Path.repository.commonGitDirectory" 4096 -AllowEmpty
+    Assert-ForjaEvidenceString $Observation.repository.objectFormat "$Path.repository.objectFormat" 16 -AllowEmpty
     Assert-ForjaEvidenceKeys -Object $Observation.worktree -Allowed @('status', 'identityMatches', 'branchRef', 'head', 'fileSafety', 'trackedCount', 'untrackedCount', 'ignoredCount', 'indexFlagCount') -Required @('status', 'identityMatches', 'branchRef', 'head', 'fileSafety', 'trackedCount', 'untrackedCount', 'ignoredCount', 'indexFlagCount') -Path "$Path.worktree"
     Assert-ForjaEvidenceString $Observation.worktree.status "$Path.worktree.status" 32
     if ($Observation.worktree.identityMatches -isnot [bool]) { throw (New-ForjaEvidenceError "Expected Boolean at $Path.worktree.identityMatches") }
@@ -130,9 +130,47 @@ function Assert-ForjaEvidenceObservation {
     }
     Assert-ForjaEvidenceKeys -Object $Observation.candidate -Allowed @('status', 'commit', 'tree', 'isCommit') -Required @('status', 'commit', 'tree', 'isCommit') -Path "$Path.candidate"
     Assert-ForjaEvidenceString $Observation.candidate.status "$Path.candidate.status" 32
-    Assert-ForjaEvidenceString $Observation.candidate.commit "$Path.candidate.commit" 64
-    Assert-ForjaEvidenceString $Observation.candidate.tree "$Path.candidate.tree" 64
+    Assert-ForjaEvidenceString $Observation.candidate.commit "$Path.candidate.commit" 64 -AllowEmpty
+    Assert-ForjaEvidenceString $Observation.candidate.tree "$Path.candidate.tree" 64 -AllowEmpty
     if ($Observation.candidate.isCommit -isnot [bool]) { throw (New-ForjaEvidenceError "Expected Boolean at $Path.candidate.isCommit") }
+    if ($Observation.status -notin @('Current', 'Changed', 'Unavailable', 'Refused')) { throw (New-ForjaEvidenceError "Unsupported observation status at $Path.status") }
+    $digestContent = [ordered]@{
+        status = $Observation.status
+        reason = $Observation.reason
+        observedAtUtc = $Observation.observedAtUtc
+        subjectDigest = $null
+        repository = $Observation.repository
+        worktree = $Observation.worktree
+        candidate = $Observation.candidate
+        configurationDigest = $Observation.configurationDigest
+        planDigest = $Observation.planDigest
+        dependencyDigest = $Observation.dependencyDigest
+    }
+    if ((Get-ForjaObjectIdentity -InputObject $digestContent) -cne $Observation.subjectDigest) { throw (New-ForjaEvidenceError "Observation subject digest is inconsistent at $Path") }
+}
+
+function Assert-ForjaEvidenceObservationMatchesSubject {
+    param(
+        [Parameter(Mandatory)]$Observation,
+        [Parameter(Mandatory)]$Subject,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    if ($null -eq $Observation) { throw (New-ForjaEvidenceError "Aggregate PASS requires an observation at $Path") }
+    Assert-ForjaEvidenceObservation -Observation $Observation -Path $Path
+    if ($Observation.status -cne 'Current' -or
+        $Observation.repository.repositoryRoot -cne $Subject.repository.repositoryRoot -or
+        $Observation.repository.commonGitDirectory -cne $Subject.repository.commonGitDirectory -or
+        $Observation.repository.objectFormat -cne $Subject.repository.objectFormat -or
+        $Observation.worktree.branchRef -cne $Subject.worktree.branchRef -or
+        $Observation.worktree.head -cne $Subject.candidate.commit -or
+        $Observation.candidate.commit -cne $Subject.candidate.commit -or
+        $Observation.candidate.tree -cne $Subject.candidate.tree -or
+        $Observation.configurationDigest -cne $Subject.configuration.digest -or
+        $Observation.planDigest -cne $Subject.plan.digest -or
+        $Observation.dependencyDigest -cne (Get-ForjaObjectIdentity -InputObject $Subject.dependencies)) {
+        throw (New-ForjaEvidenceError "Aggregate PASS requires matching current subject observations at $Path")
+    }
 }
 
 function Assert-ForjaEvidenceShape {
@@ -141,18 +179,19 @@ function Assert-ForjaEvidenceShape {
     if ($Evidence -isnot [System.Collections.IDictionary]) {
         throw (New-ForjaEvidenceError 'Evidence must be an object.')
     }
-    Assert-ForjaEvidenceKeys -Object $Evidence -Allowed @('schemaVersion', 'evidenceId', 'runId', 'validationSubject', 'environment', 'timestamps', 'checks', 'aggregate', 'diagnostics', 'limitations', 'unavailableDependencies', 'integrity') -Required @('schemaVersion', 'evidenceId', 'runId', 'validationSubject', 'environment', 'timestamps', 'checks', 'aggregate', 'diagnostics', 'limitations', 'unavailableDependencies', 'integrity') -Path '$'
+    Assert-ForjaEvidenceKeys -Object $Evidence -Allowed @('schemaVersion', 'evidenceId', 'runId', 'validationSubject', 'environment', 'finalObservation', 'timestamps', 'checks', 'aggregate', 'diagnostics', 'limitations', 'unavailableDependencies', 'integrity') -Required @('schemaVersion', 'evidenceId', 'runId', 'validationSubject', 'environment', 'finalObservation', 'timestamps', 'checks', 'aggregate', 'diagnostics', 'limitations', 'unavailableDependencies', 'integrity') -Path '$'
     if (($Evidence.schemaVersion -isnot [long] -and $Evidence.schemaVersion -isnot [int]) -or $Evidence.schemaVersion -ne 1) { throw (New-ForjaEvidenceError 'Unsupported evidence schemaVersion.') }
     foreach ($id in @('evidenceId', 'runId')) { if (-not (Test-ForjaEvidenceGuid $Evidence[$id])) { throw (New-ForjaEvidenceError "Invalid GUID at `$.${id}") } }
 
     $subject = $Evidence.validationSubject
     if ($subject -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError 'validationSubject must be an object.') }
-    Assert-ForjaEvidenceKeys -Object $subject -Allowed @('repository', 'worktree', 'task', 'candidate', 'configuration', 'plan', 'category', 'requiredChecks', 'authorizationReference') -Required @('repository', 'worktree', 'task', 'candidate', 'configuration', 'plan', 'category', 'requiredChecks', 'authorizationReference') -Path '$.validationSubject'
+    Assert-ForjaEvidenceKeys -Object $subject -Allowed @('repository', 'worktree', 'task', 'candidate', 'configuration', 'plan', 'dependencies', 'category', 'requiredChecks', 'authorizationReference') -Required @('repository', 'worktree', 'task', 'candidate', 'configuration', 'plan', 'dependencies', 'category', 'requiredChecks', 'authorizationReference') -Path '$.validationSubject'
     foreach ($name in @('repository', 'worktree', 'task', 'candidate', 'configuration', 'plan')) { if ($subject[$name] -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError "validationSubject.$name must be an object.") } }
     Assert-ForjaEvidenceKeys -Object $subject.repository -Allowed @('repositoryRoot', 'commonGitDirectory', 'objectFormat', 'observationSource') -Required @('repositoryRoot', 'commonGitDirectory', 'objectFormat', 'observationSource') -Path '$.validationSubject.repository'
     Assert-ForjaEvidenceString $subject.repository.repositoryRoot '$.validationSubject.repository.repositoryRoot' 4096
     Assert-ForjaEvidenceString $subject.repository.commonGitDirectory '$.validationSubject.repository.commonGitDirectory' 4096
     Assert-ForjaEvidenceString $subject.repository.objectFormat '$.validationSubject.repository.objectFormat' 16
+    if ($subject.repository.objectFormat -cne 'sha1') { throw (New-ForjaEvidenceError 'Only the supported SHA-1 Git object format is accepted.') }
     Assert-ForjaEvidenceString $subject.repository.observationSource '$.validationSubject.repository.observationSource' 64
     Assert-ForjaEvidenceKeys -Object $subject.worktree -Allowed @('path', 'branchRef', 'registeredPath', 'actualPath', 'fileSafety') -Required @('path', 'branchRef', 'registeredPath', 'actualPath', 'fileSafety') -Path '$.validationSubject.worktree'
     foreach ($name in @('path', 'registeredPath', 'actualPath')) { Assert-ForjaEvidenceString $subject.worktree[$name] "`$.validationSubject.worktree.$name" 4096 }
@@ -170,7 +209,15 @@ function Assert-ForjaEvidenceShape {
     Assert-ForjaEvidenceKeys -Object $subject.plan -Allowed @('digest', 'identity') -Required @('digest', 'identity') -Path '$.validationSubject.plan'
     if (-not (Test-ForjaEvidenceSha256 $subject.plan.digest)) { throw (New-ForjaEvidenceError 'Invalid plan digest.') }
     Assert-ForjaEvidenceString $subject.plan.identity '$.validationSubject.plan.identity' 128
+    if ($subject.dependencies -isnot [System.Array]) { throw (New-ForjaEvidenceError 'validationSubject.dependencies must be an array.') }
+    foreach ($dependency in $subject.dependencies) {
+        if ($dependency -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError 'Dependency entries must be objects.') }
+        Assert-ForjaEvidenceKeys -Object $dependency -Allowed @('path','sha256','kind') -Required @('path','sha256','kind') -Path '$.validationSubject.dependencies[]'
+        Assert-ForjaEvidenceString $dependency.path '$.validationSubject.dependencies[].path' 4096
+        if (-not (Test-ForjaEvidenceSha256 $dependency.sha256) -or $dependency.kind -notin @('RepositoryFile','ExternalFile')) { throw (New-ForjaEvidenceError 'Invalid dependency digest or kind.') }
+    }
     Assert-ForjaEvidenceString $subject.category '$.validationSubject.category' 32
+    if ($subject.category -notin @('Code','Docs')) { throw (New-ForjaEvidenceError 'Unsupported validation category.') }
     if ($subject.requiredChecks -isnot [System.Array] -or $subject.requiredChecks.Count -eq 0) { throw (New-ForjaEvidenceError 'requiredChecks must be a nonempty array.') }
     $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     for ($i = 0; $i -lt $subject.requiredChecks.Count; $i++) {
@@ -189,12 +236,14 @@ function Assert-ForjaEvidenceShape {
     if ($null -ne $auth.authorizationId -and -not (Test-ForjaEvidenceGuid $auth.authorizationId)) { throw (New-ForjaEvidenceError 'Invalid authorization identifier.') }
     Assert-ForjaEvidenceString $auth.action '$.validationSubject.authorizationReference.action' 128 -AllowEmpty
     if ($null -ne $auth.planDigest -and -not (Test-ForjaEvidenceSha256 $auth.planDigest)) { throw (New-ForjaEvidenceError 'Invalid authorization plan digest.') }
+    if ($auth.action -cne 'ExecuteValidationPlan' -or ($null -ne $auth.planDigest -and $auth.planDigest -cne $subject.plan.digest)) { throw (New-ForjaEvidenceError 'Authorization reference does not match the supported action and plan.') }
 
     $environment = $Evidence.environment
     if ($environment -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError 'environment must be an object.') }
     Assert-ForjaEvidenceKeys -Object $environment -Allowed @('powershellVersion', 'osDescription', 'gitPath', 'gitSha256', 'gitVersion') -Required @('powershellVersion', 'osDescription', 'gitPath', 'gitSha256', 'gitVersion') -Path '$.environment'
     foreach ($name in @('powershellVersion', 'osDescription', 'gitPath', 'gitVersion')) { Assert-ForjaEvidenceString $environment[$name] "`$.environment.$name" 512 -AllowEmpty }
     if (-not (Test-ForjaEvidenceSha256 $environment.gitSha256)) { throw (New-ForjaEvidenceError 'Invalid Git executable digest.') }
+    Assert-ForjaEvidenceObservation $Evidence.finalObservation '$.finalObservation'
 
     Assert-ForjaEvidenceKeys -Object $Evidence.timestamps -Allowed @('startedAtUtc', 'endedAtUtc') -Required @('startedAtUtc', 'endedAtUtc') -Path '$.timestamps'
     Assert-ForjaEvidenceTimestamp $Evidence.timestamps.startedAtUtc '$.timestamps.startedAtUtc'
@@ -208,13 +257,16 @@ function Assert-ForjaEvidenceShape {
         $check = $Evidence.checks[$i]
         if ($check -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError "Actual check $i must be an object.") }
         Assert-ForjaEvidenceKeys -Object $check -Allowed @('id', 'order', 'successCondition', 'outcome', 'reason', 'preObservation', 'execution', 'postObservation') -Required @('id', 'order', 'successCondition', 'outcome', 'reason', 'preObservation', 'execution', 'postObservation') -Path "`$.checks[$i]"
-        if ($check.id -cne $subject.requiredChecks[$i].id -or $check.order -ne $i -or $check.successCondition -cne $subject.requiredChecks[$i].successCondition) { throw (New-ForjaEvidenceError 'Actual checks do not match the ordered required inventory.') }
+        if ($check.id -cne $subject.requiredChecks[$i].id -or ($check.order -isnot [long] -and $check.order -isnot [int]) -or $check.order -ne $i -or $check.successCondition -cne $subject.requiredChecks[$i].successCondition) { throw (New-ForjaEvidenceError 'Actual checks do not match the ordered required inventory.') }
         if ($allowedOutcomes -cnotcontains $check.outcome) { throw (New-ForjaEvidenceError "Unsupported check outcome at `$.checks[$i].outcome") }
         Assert-ForjaEvidenceString $check.id "`$.checks[$i].id" 128
         Assert-ForjaEvidenceString $check.successCondition "`$.checks[$i].successCondition" 256
+        $definition = [ordered]@{ id = $check.id; order = [int]$check.order; successCondition = $check.successCondition }
+        if ((Get-ForjaObjectIdentity -InputObject $definition) -cne $subject.requiredChecks[$i].definitionDigest) { throw (New-ForjaEvidenceError 'Required check definition digest is inconsistent.') }
         Assert-ForjaEvidenceString $check.reason "`$.checks[$i].reason" 512
-        Assert-ForjaEvidenceObservation $check.preObservation "`$.checks[$i].preObservation"
-        Assert-ForjaEvidenceObservation $check.postObservation "`$.checks[$i].postObservation"
+        if ($null -ne $check.preObservation) { Assert-ForjaEvidenceObservation $check.preObservation "`$.checks[$i].preObservation" }
+        if ($null -ne $check.postObservation) { Assert-ForjaEvidenceObservation $check.postObservation "`$.checks[$i].postObservation" }
+        if ($check.successCondition -cne 'exitCode == 0') { throw (New-ForjaEvidenceError 'Only the supported exitCode == 0 success condition is accepted.') }
         $execution = $check.execution
         if ($execution -isnot [System.Collections.IDictionary]) { throw (New-ForjaEvidenceError "Execution must be an object at `$.checks[$i].execution") }
         Assert-ForjaEvidenceKeys -Object $execution -Allowed @('processStarted', 'executionStatus', 'exitCode', 'startedAtUtc', 'endedAtUtc', 'diagnosticReference') -Required @('processStarted', 'executionStatus', 'exitCode', 'startedAtUtc', 'endedAtUtc', 'diagnosticReference') -Path "`$.checks[$i].execution"
@@ -226,7 +278,14 @@ function Assert-ForjaEvidenceShape {
         if ([datetimeoffset]::Parse($execution.endedAtUtc) -lt [datetimeoffset]::Parse($execution.startedAtUtc)) { throw (New-ForjaEvidenceError "Check execution end precedes its start at `$.checks[$i].execution") }
         if ($null -ne $execution.diagnosticReference) { Assert-ForjaEvidenceString $execution.diagnosticReference "`$.checks[$i].execution.diagnosticReference" 128 -AllowEmpty }
         if ($execution.executionStatus -notin @('NotStarted', 'Exited', 'UncertainAfterStart')) { throw (New-ForjaEvidenceError "Unsupported execution status at `$.checks[$i].execution.executionStatus") }
-        if ($check.outcome -ceq 'PASS' -and (-not $execution.processStarted -or $execution.executionStatus -cne 'Exited' -or $execution.exitCode -ne 0)) { throw (New-ForjaEvidenceError "PASS is contradictory to native execution at `$.checks[$i]") }
+        if (($execution.executionStatus -ceq 'NotStarted' -and ($execution.processStarted -or $null -ne $execution.exitCode)) -or ($execution.executionStatus -ceq 'Exited' -and (-not $execution.processStarted -or $null -eq $execution.exitCode)) -or ($execution.executionStatus -ceq 'UncertainAfterStart' -and -not $execution.processStarted)) { throw (New-ForjaEvidenceError 'Native process state contradicts its exit status.') }
+        if ($check.outcome -ceq 'NOT RUN' -and $execution.processStarted) { throw (New-ForjaEvidenceError 'NOT RUN cannot describe a started process.') }
+        if ($check.outcome -ceq 'PASS') {
+            if ($null -eq $check.preObservation -or $null -eq $check.postObservation) { throw (New-ForjaEvidenceError "PASS requires both pre and post observations at `$.checks[$i]") }
+            if (-not $execution.processStarted -or $execution.executionStatus -cne 'Exited' -or $execution.exitCode -ne 0) { throw (New-ForjaEvidenceError "PASS is contradictory to native execution at `$.checks[$i]") }
+            Assert-ForjaEvidenceObservation -Observation $check.preObservation -Path "`$.checks[$i].preObservation"
+            Assert-ForjaEvidenceObservation -Observation $check.postObservation -Path "`$.checks[$i].postObservation"
+        }
         if ($check.outcome -ceq 'FAIL' -and (-not $execution.processStarted -or $execution.executionStatus -cne 'Exited' -or $execution.exitCode -eq 0 -or $null -eq $execution.exitCode)) { throw (New-ForjaEvidenceError "FAIL is contradictory to native execution at `$.checks[$i]") }
         if ($check.outcome -ceq 'NOT APPLICABLE' -and -not $check.reason.StartsWith('NotApplicable:', [System.StringComparison]::Ordinal)) { throw (New-ForjaEvidenceError "NOT APPLICABLE requires a rule and rationale at `$.checks[$i]") }
     }
@@ -243,6 +302,13 @@ function Assert-ForjaEvidenceShape {
     $failCount = @($Evidence.checks | Where-Object { $_.outcome -ceq 'FAIL' }).Count
     if ($Evidence.aggregate.applicable -and $Evidence.aggregate.evidenceValidity -cne 'CURRENT') { throw (New-ForjaEvidenceError 'Only CURRENT evidence can be applicable.') }
     if ($Evidence.aggregate.verification -ceq 'PASS' -and ($passCount -ne $Evidence.checks.Count -or $Evidence.aggregate.operationOutcome -cne 'SUCCEEDED_VERIFIED' -or $Evidence.aggregate.evidenceValidity -cne 'CURRENT' -or -not $Evidence.aggregate.applicable)) { throw (New-ForjaEvidenceError 'Aggregate PASS is contradictory to required check or applicability state.') }
+    if ($Evidence.aggregate.verification -ceq 'PASS') {
+        Assert-ForjaEvidenceObservationMatchesSubject -Observation $Evidence.finalObservation -Subject $subject -Path '$.finalObservation'
+        for ($i = 0; $i -lt $Evidence.checks.Count; $i++) {
+            Assert-ForjaEvidenceObservationMatchesSubject -Observation $Evidence.checks[$i].preObservation -Subject $subject -Path "`$.checks[$i].preObservation"
+            Assert-ForjaEvidenceObservationMatchesSubject -Observation $Evidence.checks[$i].postObservation -Subject $subject -Path "`$.checks[$i].postObservation"
+        }
+    }
     if ($Evidence.aggregate.verification -ceq 'FAIL' -and ($failCount -eq 0 -or $notRunCount -gt 0)) { throw (New-ForjaEvidenceError 'Aggregate FAIL requires a complete set with at least one failed check.') }
     if ($Evidence.diagnostics -isnot [System.Array] -or $Evidence.limitations -isnot [System.Array] -or $Evidence.unavailableDependencies -isnot [System.Array]) { throw (New-ForjaEvidenceError 'Diagnostic, limitation, and unavailable-dependency fields must be arrays.') }
     foreach ($item in @($Evidence.limitations + $Evidence.unavailableDependencies)) { Assert-ForjaEvidenceString $item '$.limitations[]' 512 -AllowEmpty }
@@ -262,6 +328,7 @@ function New-ForjaEvidence {
     param(
         [Parameter(Mandatory)][System.Collections.IDictionary]$ValidationSubject,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Environment,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$FinalObservation,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Timestamps,
         [Parameter(Mandatory)][System.Collections.IDictionary[]]$Checks,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Aggregate,
@@ -276,6 +343,7 @@ function New-ForjaEvidence {
         runId = [guid]::NewGuid().ToString('D')
         validationSubject = $ValidationSubject
         environment = $Environment
+        finalObservation = $FinalObservation
         timestamps = $Timestamps
         checks = @($Checks)
         aggregate = $Aggregate
@@ -376,6 +444,7 @@ function Test-ForjaEvidenceApplicability {
         candidate = $Evidence.validationSubject.candidate
         configuration = $Evidence.validationSubject.configuration
         plan = $Evidence.validationSubject.plan
+        dependencies = $Evidence.validationSubject.dependencies
         category = $Evidence.validationSubject.category
         requiredChecks = $Evidence.validationSubject.requiredChecks
         authorizationReference = $Evidence.validationSubject.authorizationReference
@@ -391,19 +460,20 @@ function Get-ForjaEvidenceShareableSummary {
     param([Parameter(Mandatory)]$Evidence)
 
     Assert-ForjaEvidence -Evidence $Evidence | Out-Null
+    $taskIdentifier = if ($Evidence.validationSubject.task.id -match '\A[A-Z][A-Z0-9]*-[0-9]{1,12}\z') { $Evidence.validationSubject.task.id } else { '<redacted>' }
     [pscustomobject]@{
         Disclosure = 'ShareableSummary'
         SchemaVersion = $Evidence.schemaVersion
         EvidenceId = $Evidence.evidenceId
         RunId = $Evidence.runId
-        Task = [pscustomobject]@{ Id = $Evidence.validationSubject.task.id; ScopeRevision = $Evidence.validationSubject.task.scopeRevision }
+        Task = [pscustomobject]@{ Id = $taskIdentifier }
         Candidate = [pscustomobject]@{ Commit = $Evidence.validationSubject.candidate.commit; Tree = $Evidence.validationSubject.candidate.tree }
         Category = $Evidence.validationSubject.category
-        RequiredChecks = @($Evidence.checks | ForEach-Object { [pscustomobject]@{ Id = $_.id; Order = $_.order; Outcome = $_.outcome; Reason = $_.reason } })
-        Aggregate = [pscustomobject]@{ Verification = $Evidence.aggregate.verification; OperationOutcome = $Evidence.aggregate.operationOutcome; EvidenceValidity = $Evidence.aggregate.evidenceValidity; Applicable = $Evidence.aggregate.applicable; Reason = $Evidence.aggregate.reason }
+        RequiredChecks = @($Evidence.checks | ForEach-Object { [pscustomobject]@{ Order = $_.order; Outcome = $_.outcome; ReasonCode = if ($_.reason -in @('ExitCodeZero','ExitCodeNonZero','ProcessDidNotStart','ProcessNotStarted','InterruptedOrUncertainProcessOutcome')) { $_.reason } else { 'Other' } } })
+        Aggregate = [pscustomobject]@{ Verification = $Evidence.aggregate.verification; OperationOutcome = $Evidence.aggregate.operationOutcome; EvidenceValidity = $Evidence.aggregate.evidenceValidity; Applicable = $Evidence.aggregate.applicable }
         Timestamps = $Evidence.timestamps
-        Limitations = @($Evidence.limitations)
-        UnavailableDependencies = @($Evidence.unavailableDependencies)
+        Limitations = @('Point-in-time observations; arbitrary child processes, network state, and transient changes are outside the supported boundary.')
+        UnavailableDependencyCount = @($Evidence.unavailableDependencies).Count
         EvidenceDigest = $Evidence.integrity.evidenceDigest
     }
 }
@@ -416,16 +486,33 @@ function Save-ForjaEvidence {
     )
 
     Assert-ForjaEvidence -Evidence $Evidence | Out-Null
+    if (-not [System.IO.Path]::IsPathFullyQualified($Path)) { return [pscustomobject]@{ Persisted = $false; Path = $null; Reason = 'StoragePathMustBeAbsolute' } }
     $resolved = [System.IO.Path]::GetFullPath($Path)
-    if (-not [System.IO.Path]::IsPathFullyQualified($Path)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StoragePathMustBeAbsolute' } }
     $parent = Split-Path -Parent $resolved
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageDirectoryUnavailable' } }
-    $repositoryRoot = [System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.repositoryRoot).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-    $candidatePath = $resolved
-    if ($candidatePath.StartsWith($repositoryRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageInsideValidatedRepository' } }
+    $pathComparison = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $roots = @([System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.repositoryRoot), [System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.commonGitDirectory), [System.IO.Path]::GetFullPath($Evidence.validationSubject.worktree.path))
+    foreach ($rootPath in $roots) {
+        $root = $rootPath.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        if ($resolved.Equals($rootPath,$pathComparison) -or $resolved.StartsWith($root,$pathComparison)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageInsideValidatedRepository' } }
+    }
+    $cursor = [System.IO.DirectoryInfo]::new($parent)
+    try {
+        while ($null -ne $cursor) {
+            if (($cursor.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StoragePathHasReparsePoint' } }
+            $cursor = $cursor.Parent
+        }
+    }
+    catch {
+        return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StoragePathAncestorUnavailable'; Diagnostic = $_.Exception.Message }
+    }
     if (Test-Path -LiteralPath $resolved) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'EvidencePathAlreadyExists' } }
     try {
-        [System.IO.File]::WriteAllText($resolved, (ConvertTo-ForjaEvidenceJson -Evidence $Evidence), [System.Text.UTF8Encoding]::new($false))
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-ForjaEvidenceJson -Evidence $Evidence))
+        $stream = [System.IO.FileStream]::new($resolved, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        $persisted = ConvertFrom-ForjaEvidenceJson -Json (Get-Content -Raw -LiteralPath $resolved)
+        if ($persisted.integrity.evidenceDigest -cne $Evidence.integrity.evidenceDigest) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'EvidencePersistenceVerificationFailed' } }
         return [pscustomobject]@{ Persisted = $true; Path = $resolved; Reason = 'EvidencePersisted'; EvidenceDigest = $Evidence.integrity.evidenceDigest }
     }
     catch {

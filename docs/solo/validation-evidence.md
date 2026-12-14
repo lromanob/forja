@@ -11,14 +11,17 @@ The engine re-establishes the repository, worktree registration and actual check
 The supported dependency boundary is intentionally strict:
 
 - the resolved executable and its SHA-256 are covered by the execution plan;
-- repository-local or external file dependencies may be supplied explicitly with their absolute path, kind, and SHA-256;
-- arbitrary interpreter imports, child processes, network state, external files not declared by the caller, generated artifacts, and continuous mutation monitoring are not comprehensively discovered.
+- a complete dependency array is required, including an explicit empty array when no file dependencies apply;
+- PowerShell `-File`/`-f` inputs must be named with an absolute path, `RepositoryFile` or `ExternalFile` kind, and SHA-256; repository files must resolve inside the selected task worktree;
+- only `--version` or `-File`/`-f` PowerShell invocation forms are supported; arbitrary `-Command` strings and encoded interpreter input are refused;
+- `-File` inputs must be explicitly declared, and undeclared file inputs block validation;
+- arbitrary interpreter imports, child processes, network state, generated artifacts, and continuous mutation monitoring are not comprehensively discovered.
 
 Dirty, ignored, or relevant index state is not a candidate-bound PASS. Observation is point-in-time and is not atomic with native process execution.
 
 ## Evidence v1
 
-`schemas/forja-evidence-v1.schema.json` and the runtime validator in `Forja.Evidence.psm1` define the versioned representation. Evidence has a stable schema version, run/evidence IDs, exact validation subject, environment/tool identities, ordered complete check inventory, per-check pre/post observations, native execution facts, aggregate verification, operation outcome, evidence validity, timestamps, diagnostics, limitations, unavailable dependencies, and a SHA-256 integrity digest over canonical `ForjaCanonicalJson/v1` content. Unknown fields, duplicate JSON keys, malformed scalar types, reordered/missing checks, contradictory identities, and digest mismatches are rejected.
+`schemas/forja-evidence-v1.schema.json` and the runtime validator in `Forja.Evidence.psm1` define the versioned representation. Evidence has a stable schema version, run/evidence IDs, exact validation subject including the supported dependency inventory, environment/tool identities, ordered complete check inventory, optional pre/post observations for unreached checks, native execution facts, aggregate verification, operation outcome, evidence validity, timestamps, diagnostics, limitations, unavailable dependencies, and a SHA-256 integrity digest over canonical `ForjaCanonicalJson/v1` content. Unknown fields, duplicate JSON keys, malformed scalar types, reordered/missing checks, contradictory identities, and digest mismatches are rejected.
 
 The check outcomes remain distinct:
 
@@ -31,9 +34,9 @@ Aggregate `PASS` additionally requires a complete nonempty required set, `SUCCEE
 
 ## Freshness and storage
 
-`Test-ForjaEvidenceApplicability` compares a validated evidence record with the current subject and environment and applies a deterministic maximum age. Changed candidate, configuration, plan, dependency, or environment state makes evidence stale or inapplicable; historical evidence is not rewritten. `Save-ForjaEvidence` requires an absolute existing destination outside the validated repository and refuses to overwrite an existing file. The caller must pass the destination explicitly; publication is not performed.
+`Test-ForjaEvidenceApplicability` compares a validated evidence record with the current subject and environment and applies a deterministic maximum age. Changed candidate, configuration, plan, dependency, or environment state makes evidence stale or inapplicable; historical evidence is not rewritten. `Save-ForjaEvidence` requires an absolute existing destination outside the validated worktree, common Git directory, and linked-worktree metadata, rejects reparse-point ancestors, refuses to overwrite an existing file, and verifies the persisted bytes before reporting durable evidence. The caller must pass the destination explicitly; publication is not performed. A failed write is not retried or deleted, so any possible partial persistence remains for inspection.
 
-Local evidence may retain bounded native diagnostics for investigation. `Get-ForjaEvidenceShareableSummary` exposes only an allowlisted summary: task/scope, candidate, category, check outcomes, aggregate state, timestamps, limitations, unavailable dependencies, and evidence digest. It does not expose raw arguments, environment values, native output, credentials, or local configuration/worktree paths.
+Local evidence may retain bounded native diagnostics for investigation. `Get-ForjaEvidenceShareableSummary` exposes only an allowlisted summary: a validated task identifier, candidate, category, check order/outcome codes, aggregate state, timestamps, bounded controlled limitations, unavailable-dependency count, and evidence digest. Caller-controlled scope text, check identifiers, reasons, raw arguments, environment values, native output, credentials, and local configuration/worktree paths are omitted or reduced to controlled codes.
 
 ## Reproducible verification
 

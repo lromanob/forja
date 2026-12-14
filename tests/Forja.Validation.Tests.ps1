@@ -9,6 +9,8 @@ BeforeAll {
     Import-Module (Join-Path $script:RepositoryRoot 'src/Forja.Configuration/Forja.Trust.psm1') -Force
     Import-Module (Join-Path $script:RepositoryRoot 'src/Forja.GitIdentity/Forja.GitIdentity.psm1') -Force
     $script:PowerShellPath = (Get-Process -Id $PID).Path
+    $script:ReadFileFixture = Join-Path $script:RepositoryRoot 'tests/fixtures/read-file-and-write.ps1'
+    $script:FailureFixture = Join-Path $script:RepositoryRoot 'tests/fixtures/exit-with-code.ps1'
 
     function Invoke-TestGit {
         param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string[]]$Arguments)
@@ -59,6 +61,15 @@ BeforeAll {
         $plan = New-ForjaExecutionPlan -ConfigurationRecord $record -RepositoryRoot $root -Category Code
         $requiredChecks = @($plan.Commands | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Order = [array]::IndexOf($plan.Commands, $_); SuccessCondition = 'exitCode == 0' } })
         $authorization = New-ForjaPlanAuthorization -Decision Approved -PlanDigest $plan.PlanDigest -ConfigurationDigest $record.ConfigurationDigest -Grantor 'fixture-owner'
+        $declaredDependencies = [System.Collections.Generic.List[object]]::new()
+        foreach ($command in $plan.Commands) {
+            for ($argumentIndex = 0; $argumentIndex -lt $command.Arguments.Count; $argumentIndex++) {
+                if ($command.Arguments[$argumentIndex] -in @('-File','-f') -and $argumentIndex + 1 -lt $command.Arguments.Count) {
+                    $inputPath = [System.IO.Path]::GetFullPath($command.Arguments[$argumentIndex + 1])
+                    if (Test-Path -LiteralPath $inputPath -PathType Leaf) { $declaredDependencies.Add([pscustomobject]@{ Path = $inputPath; Sha256 = Get-ForjaSha256 -Path $inputPath; Kind = 'ExternalFile' }) }
+                }
+            }
+        }
         $subject = [pscustomobject]@{
             RepositoryRoot = $repository.RepositoryRoot
             CommonGitDirectory = $repository.GitCommonDirectory
@@ -74,7 +85,7 @@ BeforeAll {
             Category = 'Code'
             RequiredChecks = $requiredChecks
             AuthorizationReference = [pscustomobject]@{ AuthorizationId = $authorization.AuthorizationId; Action = 'ExecuteValidationPlan'; PlanDigest = $plan.PlanDigest }
-            Dependencies = @()
+            Dependencies = @($declaredDependencies)
         }
         [pscustomobject]@{ Root = $root; ConfigPath = $configPath; Repository = $repository; Commit = $commit; Record = $record; Plan = $plan; Authorization = $authorization; Subject = $subject }
     }
@@ -93,10 +104,50 @@ Describe 'FORJA candidate-bound validation and evidence' {
         (Test-Path -LiteralPath $evidencePath) | Should -BeTrue
         $roundTrip = ConvertFrom-ForjaEvidenceJson -Json (Get-Content -Raw -LiteralPath $evidencePath)
         (Test-ForjaEvidence -Evidence $roundTrip).IsValid | Should -BeTrue
+        $schemaPath = Join-Path $PSScriptRoot '..\schemas\forja-evidence-v1.schema.json'
+        (Test-Json -Json (ConvertTo-ForjaEvidenceJson -Evidence $result.Evidence) -SchemaFile $schemaPath) | Should -BeTrue
+    }
+
+    It 'binds execution to the exact registered linked worktree and refuses a sibling checkout' {
+        $fixture = New-ValidationFixture
+        $linked = Join-Path $TestDrive 'linked-task-checkout'
+        $command = New-TestCommand -Id 'read-task-content' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$script:ReadFileFixture,(Join-Path $linked 'tracked.txt'),(Join-Path $linked 'task-marker.txt'))
+        Write-TestV2Configuration -Path $fixture.ConfigPath -Code @($command)
+        Invoke-TestGit $fixture.Root @('add','--','forja.config.json') | Out-Null
+        Invoke-TestGit $fixture.Root @('commit','-m','configure linked fixture') | Out-Null
+        Invoke-TestGit $fixture.Root @('worktree','add','-b','feature/forja-006',$linked,'HEAD') | Out-Null
+        Set-Content -LiteralPath (Join-Path $linked 'tracked.txt') -Value 'task checkout content' -NoNewline
+        Invoke-TestGit $linked @('add','--','tracked.txt') | Out-Null
+        Invoke-TestGit $linked @('commit','-m','distinct linked candidate') | Out-Null
+        $repository = Get-ForjaRepositoryIdentity -RepositoryPath $linked
+        $commit = Get-ForjaGitCommitObservation -RepositoryPath $linked -Commit (Invoke-TestGit $linked @('rev-parse','HEAD'))
+        $record = Import-ForjaConfiguration -Path (Join-Path $linked 'forja.config.json')
+        $plan = New-ForjaExecutionPlan -ConfigurationRecord $record -RepositoryRoot $linked -Category Code
+        $grant = New-ForjaPlanAuthorization -Decision Approved -PlanDigest $plan.PlanDigest -ConfigurationDigest $record.ConfigurationDigest -Grantor 'fixture-owner'
+        $subject = [pscustomobject]@{
+            RepositoryRoot = $repository.RepositoryRoot; CommonGitDirectory = $repository.GitCommonDirectory; WorktreePath = $linked
+            BranchRef = 'refs/heads/feature/forja-006'; CandidateCommit = $commit.Commit; CommitTree = $commit.Tree
+            TaskId = 'FORJA-005'; Owner = 'fixture-owner'; ScopeRevision = 'linked-worktree-test'
+            ConfigurationDigest = $record.ConfigurationDigest; PlanDigest = $plan.PlanDigest; Category = 'Code'
+            RequiredChecks = @($plan.Commands | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Order = [array]::IndexOf($plan.Commands,$_); SuccessCondition = 'exitCode == 0' } })
+            AuthorizationReference = [pscustomobject]@{ AuthorizationId = $grant.AuthorizationId; Action = 'ExecuteValidationPlan'; PlanDigest = $plan.PlanDigest }
+            Dependencies = @([pscustomobject]@{ Path = $script:ReadFileFixture; Sha256 = (Get-ForjaSha256 -Path $script:ReadFileFixture); Kind = 'ExternalFile' })
+        }
+        $wrong = Invoke-ForjaValidation -ConfigurationPath (Join-Path $linked 'forja.config.json') -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $subject -Authorization $grant
+        $wrong.Outcome | Should -BeIn @('BLOCKED','REFUSED')
+        (Test-Path -LiteralPath (Join-Path $linked 'task-marker.txt')) | Should -BeFalse
+        $right = Invoke-ForjaValidation -ConfigurationPath (Join-Path $linked 'forja.config.json') -RepositoryRoot $linked -Category Code -ExpectedSubject $subject -Authorization $grant
+        (Get-Content -Raw -LiteralPath (Join-Path $linked 'task-marker.txt')).Trim() | Should -Be 'task checkout content'
+        (Test-Path -LiteralPath (Join-Path $fixture.Root 'task-marker.txt')) | Should -BeFalse
+        $right.VerificationStatus | Should -Not -Be 'PASS'
+        $worktreeMetadata = Get-ChildItem -LiteralPath (Join-Path $repository.GitCommonDirectory 'worktrees') -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $worktreeMetadata) {
+            (Save-ForjaEvidence -Evidence $right.Evidence -Path (Join-Path $worktreeMetadata.FullName 'forja-test-evidence.json')).Reason | Should -Be 'StorageInsideValidatedRepository'
+        }
     }
 
     It 'preserves a failed check separately from operation outcome' {
-        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'fail' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'exit 7')), (New-TestCommand -Id 'unreached' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '--version')))
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'fail' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:FailureFixture, '7')), (New-TestCommand -Id 'unreached' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '--version')))
         $fixture.Authorization = New-ForjaPlanAuthorization -Decision Approved -PlanDigest $fixture.Plan.PlanDigest -ConfigurationDigest $fixture.Record.ConfigurationDigest -Grantor 'fixture-owner'
         $fixture.Subject.AuthorizationReference.AuthorizationId = $fixture.Authorization.AuthorizationId
         $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
@@ -117,14 +168,23 @@ Describe 'FORJA candidate-bound validation and evidence' {
         $deniedResult.VerificationStatus | Should -Not -Be 'PASS'
     }
 
-    It 'blocks a structurally valid empty category at the plan boundary' {
-        $fixture = New-ValidationFixture -Commands @()
-        $fixture.Subject.RequiredChecks = @([pscustomobject]@{ Id = 'missing'; Order = 0; SuccessCondition = 'exitCode == 0' })
-        $fixture.Subject.PlanDigest = ('0' * 64)
+    It 'refuses a grant that does not match the subject authorization reference' {
+        $marker = Join-Path $TestDrive 'mismatched-authorization.txt'
+        $scriptPath = Join-Path $TestDrive 'auth-marker.ps1'
+        Set-Content -LiteralPath $scriptPath -Value "Set-Content -LiteralPath '$marker' -Value 'started' -NoNewline" -NoNewline
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'authorization-check' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$scriptPath)))
+        $fixture.Subject.AuthorizationReference.AuthorizationId = [guid]::NewGuid().ToString('D')
         $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
-        $result.Outcome | Should -Be 'BLOCKED'
-        $result.Reason | Should -Be 'EmptyRequiredCheckSet'
-        $result.VerificationStatus | Should -Not -Be 'PASS'
+        $result.Outcome | Should -Be 'REFUSED'
+        $result.Reason | Should -Be 'AuthorizationReferenceMismatch'
+        $marker | Should -Not -Exist
+    }
+
+    It 'blocks a structurally valid empty category at the plan boundary' {
+        $fixture = New-ValidationFixture
+        $emptyConfiguration = Import-ForjaConfiguration -Path $fixture.ConfigPath
+        $emptyConfiguration.Configuration.checks.Code = @()
+        { New-ForjaExecutionPlan -ConfigurationRecord $emptyConfiguration -RepositoryRoot $fixture.Root -Category Code } | Should -Throw '*at least one check*'
     }
 
     It 'stops and invalidates evidence when a check mutates tracked state' {
@@ -168,6 +228,11 @@ Describe 'FORJA candidate-bound validation and evidence' {
         $tampered = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence $result.Evidence)
         $tampered.aggregate.verification = 'FAIL'
         (Test-ForjaEvidence -Evidence $tampered).IsValid | Should -BeFalse
+        $contradictory = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence $result.Evidence)
+        $contradictory.finalObservation.status = 'Changed'
+        $evidenceModule = Get-Module Forja.Evidence
+        & $evidenceModule { param($value) $value.integrity.evidenceDigest = Get-ForjaEvidenceDigest -Evidence $value } $contradictory
+        (Test-ForjaEvidence -Evidence $contradictory).IsValid | Should -BeFalse
         { ConvertFrom-ForjaEvidenceJson -Json '{"schemaVersion":1,"schemaVersion":1}' } | Should -Throw
         $summaryJson = Get-ForjaEvidenceShareableSummary -Evidence $result.Evidence | ConvertTo-Json -Depth 20
         $summaryJson | Should -Not -Match [regex]::Escape($fixture.Subject.ConfigurationDigest)
@@ -186,5 +251,48 @@ Describe 'FORJA candidate-bound validation and evidence' {
         $saved.Persisted | Should -BeFalse
         $saved.Reason | Should -Be 'EvidencePathAlreadyExists'
         (Get-Content -Raw -LiteralPath $collision) | Should -Be 'preserve'
+        $metadataTarget = Join-Path $fixture.Subject.CommonGitDirectory 'forja-test-evidence.json'
+        (Save-ForjaEvidence -Evidence $result.Evidence -Path $metadataTarget).Reason | Should -Be 'StorageInsideValidatedRepository'
+        $worktreeTarget = Join-Path $fixture.Subject.WorktreePath 'forja-test-evidence.json'
+        (Save-ForjaEvidence -Evidence $result.Evidence -Path $worktreeTarget).Reason | Should -Be 'StorageInsideValidatedRepository'
+        $writeFailureParent = Join-Path $TestDrive 'evidence-parent-file'
+        Set-Content -LiteralPath $writeFailureParent -Value 'not-a-directory' -NoNewline
+        (Save-ForjaEvidence -Evidence $result.Evidence -Path (Join-Path $writeFailureParent 'evidence.json')).Reason | Should -Be 'StorageDirectoryUnavailable'
+    }
+
+    It 'refuses a reparse-point storage ancestor when the disposable fixture supports links' {
+        $fixture = New-ValidationFixture
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $targetRoot = Join-Path $TestDrive 'reparse-target'
+        $linkRoot = Join-Path $TestDrive 'reparse-link'
+        New-Item -ItemType Directory -Path $targetRoot | Out-Null
+        try { New-Item -ItemType SymbolicLink -Path $linkRoot -Target $targetRoot -ErrorAction Stop | Out-Null }
+        catch {
+            try { New-Item -ItemType Junction -Path $linkRoot -Target $targetRoot -ErrorAction Stop | Out-Null }
+            catch { Set-ItResult -Skipped -Because 'Reparse-point creation is unavailable in this disposable test context.'; return }
+        }
+        $save = Save-ForjaEvidence -Evidence $result.Evidence -Path (Join-Path $linkRoot 'evidence.json')
+        $save.Reason | Should -Be 'StoragePathHasReparsePoint'
+    }
+
+    It 'refuses arbitrary PowerShell command strings before native start' {
+        $marker = Join-Path $TestDrive 'unsupported-command-marker.txt'
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'unsupported-command' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "Set-Content -LiteralPath '$marker' -Value started")))
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'UnsupportedInterpreterCommandInput'
+        $marker | Should -Not -Exist
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+    }
+
+    It 'rejects a repository file declared as an external dependency' {
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'wrong-kind' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', 'forja.config.json')))
+        $fixture.Subject.Dependencies = @([pscustomobject]@{ Path = (Join-Path $fixture.Root 'forja.config.json'); Sha256 = (Get-ForjaSha256 -Path (Join-Path $fixture.Root 'forja.config.json')); Kind = 'ExternalFile' })
+        $fixture.Subject.RequiredChecks[0].Id | Should -Be 'wrong-kind'
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'DependencyKindMismatch'
+        $result.VerificationStatus | Should -Not -Be 'PASS'
+        $result.Evidence | Should -BeNullOrEmpty
     }
 }

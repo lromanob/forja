@@ -86,6 +86,9 @@ function New-ForjaExecutionPlan {
         throw (New-ForjaPlanError "Repository root is unavailable: $resolvedRoot")
     }
     $configuredCommands = @($ConfigurationRecord.Configuration.checks[$Category])
+    if ($configuredCommands.Count -eq 0) {
+        throw (New-ForjaPlanError "Executable validation plans must contain at least one check: $Category")
+    }
 
     $commands = foreach ($command in $configuredCommands) {
         $executable = Resolve-ForjaExecutable -Name $command.executable.name -Resolution $command.executable.resolution
