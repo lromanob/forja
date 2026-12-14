@@ -21,7 +21,7 @@ Evidence for a check or transition MUST identify, as applicable:
 - completeness, freshness, limitations, and unavailable dependencies; and
 - the authorization reference when the evidenced operation required authority.
 
-FORJA-005 defines the v1 schema, canonical serialization, bounded local storage, retention-by-append, and digest integrity representation in `schemas/forja-evidence-v1.schema.json`. The digest does not provide authentication, human authorization, or tamper resistance against malicious local processes; signing remains out of scope.
+The definitive schema, serialization, storage, retention, integrity protection, and signing format are deferred to FORJA-005.
 
 ## Check outcomes
 
@@ -84,4 +84,4 @@ Local evidence and provider evidence are distinct and complementary:
 
 Evidence MUST preserve failures, `NOT RUN` checks, partial effects, unknown outcomes, stale observations, and limitations. It MUST exclude or redact credentials, secrets, private data, and unnecessary personal paths without concealing identity facts required for verification. If redaction makes a required fact unverifiable, the evidence is incomplete for that consumer.
 
-The FORJA-005 v1 evidence representation and retention rules retain these distinctions and invalidation behaviors. Later implementations MUST preserve them when adding provider evidence or authenticated storage.
+FORJA-005 will define the definitive evidence representation and retention rules. It MUST retain the distinctions and invalidation behavior in this contract.
