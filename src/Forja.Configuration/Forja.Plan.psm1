@@ -86,9 +86,6 @@ function New-ForjaExecutionPlan {
         throw (New-ForjaPlanError "Repository root is unavailable: $resolvedRoot")
     }
     $configuredCommands = @($ConfigurationRecord.Configuration.checks[$Category])
-    if ($configuredCommands.Count -eq 0) {
-        throw (New-ForjaPlanError "No '$Category' checks are configured.")
-    }
 
     $commands = foreach ($command in $configuredCommands) {
         $executable = Resolve-ForjaExecutable -Name $command.executable.name -Resolution $command.executable.resolution

@@ -103,6 +103,7 @@ function Invoke-ForjaNativeCommand {
     $processStarted = $false
     $standardOutput = $null
     $standardError = $null
+    $startedAtUtc = Get-ForjaUtcNow
     try {
         if (-not $process.Start()) {
             return [pscustomobject]@{
@@ -110,6 +111,8 @@ function Invoke-ForjaNativeCommand {
                 ExecutionStatus    = 'NotStarted'
                 ProcessStarted     = $false
                 ExitCode           = $null
+                StartedAtUtc       = $startedAtUtc
+                EndedAtUtc         = Get-ForjaUtcNow
                 StdOut             = ''
                 StdErr             = ''
                 StdOutTruncated    = $false
@@ -129,6 +132,8 @@ function Invoke-ForjaNativeCommand {
             ExecutionStatus    = 'Exited'
             ProcessStarted     = $true
             ExitCode           = $process.ExitCode
+            StartedAtUtc       = $startedAtUtc
+            EndedAtUtc         = Get-ForjaUtcNow
             StdOut             = $stdout.Text
             StdErr             = $stderr.Text
             StdOutTruncated    = $stdout.Truncated
@@ -154,6 +159,8 @@ function Invoke-ForjaNativeCommand {
             ExecutionStatus    = if ($processStarted) { 'UncertainAfterStart' } else { 'NotStarted' }
             ProcessStarted     = $processStarted
             ExitCode           = $exitCode
+            StartedAtUtc       = $startedAtUtc
+            EndedAtUtc         = Get-ForjaUtcNow
             StdOut             = $stdout.Text
             StdErr             = $stderr.Text
             StdOutTruncated    = $stdout.Truncated
@@ -164,6 +171,34 @@ function Invoke-ForjaNativeCommand {
     }
     finally {
         $process.Dispose()
+    }
+}
+
+function Invoke-ForjaValidationBoundaryObserver {
+    param(
+        [AllowNull()][scriptblock]$Observer,
+        [Parameter(Mandatory)][string]$Phase,
+        [Parameter(Mandatory)]$Command,
+        [Parameter(Mandatory)][int]$Index
+    )
+
+    if ($null -eq $Observer) {
+        return $null
+    }
+    try {
+        $observation = & $Observer ([pscustomobject]@{
+            Phase = $Phase
+            Index = $Index
+            Command = $Command
+        })
+        $hasStatus = if ($observation -is [System.Collections.IDictionary]) { $observation.Contains('Status') -or $observation.Contains('status') } else { $null -ne $observation.PSObject.Properties['Status'] }
+        if ($null -eq $observation -or -not $hasStatus) {
+            return [pscustomobject]@{ Status = 'Unavailable'; Reason = 'BoundaryObserverReturnedNoStatus'; Diagnostic = $null }
+        }
+        return $observation
+    }
+    catch {
+        return [pscustomobject]@{ Status = 'Unavailable'; Reason = 'BoundaryObserverFailed'; Diagnostic = Get-ForjaExceptionDiagnostic -Exception $_.Exception }
     }
 }
 
@@ -204,7 +239,8 @@ function Invoke-ForjaAuthorizedPlan {
         [Parameter(Mandatory)][string]$ConfigurationPath,
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][ValidateSet('Code', 'Docs')][string]$Category,
-        $Authorization
+        $Authorization,
+        [AllowNull()][scriptblock]$BoundaryObserver
     )
 
     $plan = $null
@@ -225,6 +261,10 @@ function Invoke-ForjaAuthorizedPlan {
         return New-ForjaExecutionResult -Outcome $authorizationResult.Outcome -Reason $authorizationResult.Reason -Plan $plan
     }
 
+    if (@($plan.Commands).Count -eq 0) {
+        return New-ForjaExecutionResult -Outcome 'BLOCKED' -Reason 'EmptyRequiredCheckSet' -Plan $plan
+    }
+
     $initialObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $plan
     if ($initialObservation.Status -ceq 'Unavailable') {
         return New-ForjaExecutionResult -Outcome 'BLOCKED' -Reason $initialObservation.Reason -Plan $plan -Diagnostic $initialObservation.Diagnostic
@@ -239,7 +279,8 @@ function Invoke-ForjaAuthorizedPlan {
     }
 
     $results = [System.Collections.Generic.List[object]]::new()
-    foreach ($command in $currentPlan.Commands) {
+    for ($commandIndex = 0; $commandIndex -lt @($currentPlan.Commands).Count; $commandIndex++) {
+        $command = $currentPlan.Commands[$commandIndex]
         $preObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
         if ($preObservation.Status -ceq 'Unavailable') {
             $outcome = if ($results.Count -eq 0) { 'BLOCKED' } else { 'PARTIAL' }
@@ -256,9 +297,23 @@ function Invoke-ForjaAuthorizedPlan {
             return New-ForjaExecutionResult -Outcome $outcome -Reason "AuthorizationNoLongerApplicable:$($activeAuthorization.Reason)" -Plan $currentPlan -CommandResults $results.ToArray()
         }
 
+        $boundaryBefore = Invoke-ForjaValidationBoundaryObserver -Observer $BoundaryObserver -Phase 'Pre' -Command $command -Index $commandIndex
+        if ($null -ne $boundaryBefore -and $boundaryBefore.Status -cne 'Current') {
+            $outcome = if ($results.Count -eq 0) {
+                if ($boundaryBefore.Status -ceq 'Refused') { 'REFUSED' } else { 'BLOCKED' }
+            }
+            else { 'PARTIAL' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason "SubjectBoundaryBeforeCheck:$($boundaryBefore.Reason)" -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $boundaryBefore.Diagnostic
+        }
+
         $hadEstablishedEffects = @($results | Where-Object { $_.ProcessStarted }).Count -gt 0
         $nativeResult = Invoke-ForjaNativeCommand -Command $command
         $results.Add($nativeResult)
+        $boundaryAfter = Invoke-ForjaValidationBoundaryObserver -Observer $BoundaryObserver -Phase 'Post' -Command $command -Index $commandIndex
+        if ($null -ne $boundaryAfter -and $boundaryAfter.Status -cne 'Current') {
+            $outcome = if ($boundaryAfter.Status -ceq 'Unavailable') { if ($nativeResult.ProcessStarted) { 'UNKNOWN' } else { 'BLOCKED' } } else { 'PARTIAL' }
+            return New-ForjaExecutionResult -Outcome $outcome -Reason "SubjectBoundaryAfterCheck:$($boundaryAfter.Reason)" -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $boundaryAfter.Diagnostic
+        }
         $postObservation = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
         if ($postObservation.Status -ceq 'Unavailable') {
             return New-ForjaExecutionResult -Outcome 'UNKNOWN' -Reason 'PlanIdentityUnavailableAfterInvocation' -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $postObservation.Diagnostic
