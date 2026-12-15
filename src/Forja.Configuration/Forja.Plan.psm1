@@ -87,7 +87,7 @@ function New-ForjaExecutionPlan {
     }
     $configuredCommands = @($ConfigurationRecord.Configuration.checks[$Category])
     if ($configuredCommands.Count -eq 0) {
-        throw (New-ForjaPlanError "No '$Category' checks are configured.")
+        throw (New-ForjaPlanError "Executable validation plans must contain at least one check: $Category")
     }
 
     $commands = foreach ($command in $configuredCommands) {

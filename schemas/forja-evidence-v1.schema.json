@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forja.dev/schemas/forja-evidence-v1.schema.json",
+  "title": "FORJA validation evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "evidenceId", "runId", "validationSubject", "environment", "finalObservation", "timestamps", "checks", "aggregate", "diagnostics", "limitations", "unavailableDependencies", "integrity"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "evidenceId": { "$ref": "#/$defs/guid" },
+    "runId": { "$ref": "#/$defs/guid" },
+    "validationSubject": { "$ref": "#/$defs/validationSubject" },
+    "environment": { "$ref": "#/$defs/environment" },
+    "finalObservation": { "$ref": "#/$defs/observation" },
+    "timestamps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startedAtUtc", "endedAtUtc"],
+      "properties": { "startedAtUtc": { "$ref": "#/$defs/timestamp" }, "endedAtUtc": { "$ref": "#/$defs/timestamp" } }
+    },
+    "checks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/check" } },
+    "aggregate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verification", "operationOutcome", "evidenceValidity", "applicable", "reason"],
+      "properties": {
+        "verification": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED"] },
+        "operationOutcome": { "type": "string", "enum": ["SUCCEEDED_VERIFIED", "REFUSED", "BLOCKED", "FAILED", "PARTIAL", "UNKNOWN"] },
+        "evidenceValidity": { "type": "string", "enum": ["CURRENT", "STALE", "SUPERSEDED", "INCOMPLETE", "INVALID"] },
+        "applicable": { "type": "boolean" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 512 }
+      }
+    },
+    "diagnostics": { "type": "array", "items": { "$ref": "#/$defs/diagnostic" } },
+    "limitations": { "type": "array", "items": { "type": "string", "maxLength": 512 } },
+    "unavailableDependencies": { "type": "array", "items": { "type": "string", "maxLength": 512 } },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "canonicalization", "evidenceDigest"],
+      "properties": {
+        "algorithm": { "const": "SHA-256" },
+        "canonicalization": { "const": "ForjaCanonicalJson/v1" },
+        "evidenceDigest": { "$ref": "#/$defs/sha256" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["aggregate"], "properties": { "aggregate": { "required": ["verification"], "properties": { "verification": { "const": "PASS" } } } } },
+      "then": {
+        "properties": {
+          "validationSubject": {
+            "properties": {
+              "repository": { "properties": { "observationSource": { "const": "LocalGit" } } },
+              "worktree": { "properties": { "fileSafety": { "const": "CleanIncludingIgnored" } } },
+              "authorizationReference": { "properties": { "authorizationId": { "$ref": "#/$defs/guid" }, "planDigest": { "$ref": "#/$defs/sha256" } } }
+            }
+          },
+          "finalObservation": { "$ref": "#/$defs/passObservation" },
+          "checks": { "items": { "properties": { "preObservation": { "$ref": "#/$defs/passObservation" }, "postObservation": { "$ref": "#/$defs/passObservation" } } } }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "guid": { "type": "string", "minLength": 36, "maxLength": 36, "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "validationSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "worktree", "task", "candidate", "configuration", "plan", "dependencies", "category", "requiredChecks", "authorizationReference"],
+      "properties": {
+        "repository": {
+          "type": "object", "additionalProperties": false, "required": ["repositoryRoot", "commonGitDirectory", "objectFormat", "observationSource"],
+          "properties": { "repositoryRoot": { "type": "string", "minLength": 1 }, "commonGitDirectory": { "type": "string", "minLength": 1 }, "objectFormat": { "const": "sha1" }, "observationSource": { "type": "string", "minLength": 1 } }
+        },
+        "worktree": {
+          "type": "object", "additionalProperties": false, "required": ["path", "branchRef", "registeredPath", "actualPath", "fileSafety"],
+          "properties": { "path": { "type": "string", "minLength": 1 }, "branchRef": { "type": "string", "minLength": 1 }, "registeredPath": { "type": "string", "minLength": 1 }, "actualPath": { "type": "string", "minLength": 1 }, "fileSafety": { "type": "string", "minLength": 1 } }
+        },
+        "task": {
+          "type": "object", "additionalProperties": false, "required": ["id", "owner", "scopeRevision"],
+          "properties": { "id": { "type": "string", "minLength": 1 }, "owner": { "type": "string", "minLength": 1 }, "scopeRevision": { "type": "string", "minLength": 1 } }
+        },
+        "candidate": {
+          "type": "object", "additionalProperties": false, "required": ["commit", "tree"],
+          "properties": { "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" }, "tree": { "type": "string", "pattern": "^[0-9a-f]{40}$" } }
+        },
+        "configuration": {
+          "type": "object", "additionalProperties": false, "required": ["path", "digest"],
+          "properties": { "path": { "type": "string", "minLength": 1 }, "digest": { "$ref": "#/$defs/sha256" } }
+        },
+        "plan": {
+          "type": "object", "additionalProperties": false, "required": ["digest", "identity"],
+          "properties": { "digest": { "$ref": "#/$defs/sha256" }, "identity": { "type": "string", "minLength": 1 } }
+        },
+        "dependencies": { "type": "array", "items": { "$ref": "#/$defs/dependency" } },
+        "category": { "type": "string", "enum": ["Code", "Docs"] },
+        "requiredChecks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/requiredCheck" } },
+        "authorizationReference": {
+          "type": "object", "additionalProperties": false, "required": ["authorizationId", "action", "planDigest"],
+          "properties": { "authorizationId": { "anyOf": [{ "$ref": "#/$defs/guid" }, { "type": "null" }] }, "action": { "const": "ExecuteValidationPlan" }, "planDigest": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] } }
+        }
+      }
+    },
+    "requiredCheck": {
+      "type": "object", "additionalProperties": false, "required": ["id", "order", "successCondition", "definitionDigest"],
+      "properties": { "id": { "type": "string", "minLength": 1 }, "order": { "type": "integer", "minimum": 0 }, "successCondition": { "const": "exitCode == 0" }, "definitionDigest": { "$ref": "#/$defs/sha256" } }
+    },
+    "dependency": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256", "kind"],
+      "properties": { "path": { "type": "string", "minLength": 1 }, "sha256": { "$ref": "#/$defs/sha256" }, "kind": { "type": "string", "enum": ["RepositoryFile", "ExternalFile"] } }
+    },
+    "environment": {
+      "type": "object", "additionalProperties": false, "required": ["powershellVersion", "osDescription", "gitPath", "gitSha256", "gitVersion"],
+      "properties": { "powershellVersion": { "type": "string" }, "osDescription": { "type": "string" }, "gitPath": { "type": "string" }, "gitSha256": { "$ref": "#/$defs/sha256" }, "gitVersion": { "type": "string" } }
+    },
+    "observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "reason", "observedAtUtc", "subjectDigest", "repository", "worktree", "candidate", "configurationDigest", "planDigest", "dependencyDigest"],
+      "properties": {
+        "status": { "type": "string", "minLength": 1 }, "reason": { "type": "string", "minLength": 1 }, "observedAtUtc": { "$ref": "#/$defs/timestamp" }, "subjectDigest": { "$ref": "#/$defs/sha256" },
+        "repository": { "type": "object", "additionalProperties": false, "required": ["status", "repositoryRoot", "commonGitDirectory", "objectFormat"], "properties": { "status": { "type": "string" }, "repositoryRoot": { "type": "string" }, "commonGitDirectory": { "type": "string" }, "objectFormat": { "type": "string" } } },
+        "worktree": { "type": "object", "additionalProperties": false, "required": ["status", "identityMatches", "branchRef", "head", "fileSafety", "trackedCount", "untrackedCount", "ignoredCount", "indexFlagCount"], "properties": { "status": { "type": "string" }, "identityMatches": { "type": "boolean" }, "branchRef": { "type": "string" }, "head": { "type": "string" }, "fileSafety": { "type": "string" }, "trackedCount": { "type": "integer", "minimum": 0 }, "untrackedCount": { "type": "integer", "minimum": 0 }, "ignoredCount": { "type": "integer", "minimum": 0 }, "indexFlagCount": { "type": "integer", "minimum": 0 } } },
+        "candidate": { "type": "object", "additionalProperties": false, "required": ["status", "commit", "tree", "isCommit"], "properties": { "status": { "type": "string" }, "commit": { "type": "string" }, "tree": { "type": "string" }, "isCommit": { "type": "boolean" } } },
+        "configurationDigest": { "$ref": "#/$defs/sha256" }, "planDigest": { "$ref": "#/$defs/sha256" }, "dependencyDigest": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "passObservation": {
+      "allOf": [
+        { "$ref": "#/$defs/observation" },
+        {
+          "properties": {
+            "status": { "const": "Current" },
+            "repository": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" } } },
+            "worktree": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" }, "identityMatches": { "const": true }, "fileSafety": { "const": "CleanIncludingIgnored" }, "trackedCount": { "const": 0 }, "untrackedCount": { "const": 0 }, "ignoredCount": { "const": 0 }, "indexFlagCount": { "const": 0 } } },
+            "candidate": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" }, "isCommit": { "const": true } } }
+          }
+        }
+      ]
+    },
+    "execution": {
+      "type": "object", "additionalProperties": false, "required": ["processStarted", "executionStatus", "exitCode", "startedAtUtc", "endedAtUtc", "diagnosticReference"],
+      "properties": { "processStarted": { "type": "boolean" }, "executionStatus": { "type": "string" }, "exitCode": { "type": ["integer", "null"] }, "startedAtUtc": { "$ref": "#/$defs/timestamp" }, "endedAtUtc": { "$ref": "#/$defs/timestamp" }, "diagnosticReference": { "type": ["string", "null"] } }
+    },
+    "check": {
+      "type": "object", "additionalProperties": false, "required": ["id", "order", "successCondition", "outcome", "reason", "preObservation", "execution", "postObservation"],
+      "properties": { "id": { "type": "string" }, "order": { "type": "integer", "minimum": 0 }, "successCondition": { "const": "exitCode == 0" }, "outcome": { "type": "string", "enum": ["PASS", "FAIL", "NOT RUN", "NOT APPLICABLE"] }, "reason": { "type": "string" }, "preObservation": { "anyOf": [{ "$ref": "#/$defs/observation" }, { "type": "null" }] }, "execution": { "$ref": "#/$defs/execution" }, "postObservation": { "anyOf": [{ "$ref": "#/$defs/observation" }, { "type": "null" }] } }
+    },
+    "diagnostic": {
+      "type": "object", "additionalProperties": false, "required": ["reference", "text", "sensitivity"],
+      "properties": { "reference": { "type": "string", "minLength": 1 }, "text": { "type": "string" }, "sensitivity": { "type": "string", "minLength": 1 } }
+    }
+  }
+}

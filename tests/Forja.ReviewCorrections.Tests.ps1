@@ -586,4 +586,63 @@ Describe 'CFG-CR-007 authorization validity during multi-command plans' {
         $firstMarker | Should -Exist
         $secondMarker | Should -Not -Exist
     }
+
+    It 'does not expose a mutable command or accept observer command substitution' {
+        $marker = Join-Path $TestDrive 'observer-authorized-command.txt'
+        $commands = @((New-CorrectionCommand -Id 'authorized-only' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$script:WriterFixture,$marker,'authorized')))
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        $capture = [hashtable]::Synchronized(@{})
+        $observer = { param($event) $capture.Event = $event; [pscustomobject]@{ Status = 'Current'; Command = [pscustomobject]@{ ResolvedExecutable = 'unauthorized.exe'; Arguments = @(); WorkingDirectory = $TestDrive } } }.GetNewClosure()
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant -BoundaryObserver $observer
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        $capture.Event.PSObject.Properties['Command'] | Should -BeNullOrEmpty
+        (Get-Content -Raw -LiteralPath $marker).Trim() | Should -Be 'authorized'
+    }
+
+    It 'does not expose low-level authorized success as candidate-bound evidence' {
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code @((New-CorrectionCommand -Id 'authorized-only' -Arguments @('--version')))) $script:ConfigPath
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant -BoundaryObserver { param($event) [pscustomobject]@{ Status = 'Current'; Reason = 'AdvisoryOnly' } }
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        $result.PSObject.Properties['Evidence'] | Should -BeNullOrEmpty
+        $result.PSObject.Properties['VerificationStatus'] | Should -BeNullOrEmpty
+    }
+
+    It 'rechecks authorization after boundary observation and refuses an expired grant before process start' {
+        $marker = Join-Path $TestDrive 'observer-expired-command.txt'
+        $commands = @((New-CorrectionCommand -Id 'observer-expired' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$script:WriterFixture,$marker,'expired')))
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $clockStart = [datetimeoffset]'2030-01-01T00:00:00Z'
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive ($clockStart.AddMinutes(-1)) ($clockStart.AddSeconds(10))
+        Set-CorrectionClock @($clockStart,$clockStart,$clockStart,$clockStart.AddSeconds(11))
+        $observer = { param($event) [pscustomobject]@{ Status = 'Current'; Reason = 'Observed' } }
+        $result = Invoke-ForjaAuthorizedPlan $script:ConfigPath $TestDrive Code $subject.Grant -BoundaryObserver $observer
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Reason | Should -Be 'AuthorizationNoLongerApplicable:ExpiredAuthorization'
+        $marker | Should -Not -Exist
+        Reset-CorrectionClock
+    }
+
+    It 'rechecks authorization after the implementation candidate guard before process start' -Tag 'CR-FINAL-002' {
+        $marker = Join-Path $TestDrive 'candidate-guard-expired.txt'
+        $commands = @((New-CorrectionCommand -Id 'candidate-expired' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$script:WriterFixture,$marker,'expired')))
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $clockStart = [datetimeoffset]'2030-01-01T00:00:00Z'
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive ($clockStart.AddMinutes(-1)) ($clockStart.AddSeconds(10))
+        Set-CorrectionClock @($clockStart,$clockStart,$clockStart,$clockStart.AddSeconds(11))
+        try {
+            $executionModule = Get-Module Forja.Execution
+            $guard = { param($event) [pscustomobject]@{ Status = 'Current'; Reason = 'Observed' } }
+            $result = & $executionModule {
+                param($path,$root,$grant,$candidateGuard)
+                Invoke-ForjaCandidateValidationPlan -ConfigurationPath $path -RepositoryRoot $root -Category Code -Authorization $grant -CandidateSubjectGuard $candidateGuard
+            } $script:ConfigPath $TestDrive $subject.Grant $guard
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'AuthorizationNoLongerApplicable:ExpiredAuthorization'
+            $result.CommandResults.Count | Should -Be 0
+            $marker | Should -Not -Exist
+        }
+        finally { Reset-CorrectionClock }
+    }
 }

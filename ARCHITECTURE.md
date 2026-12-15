@@ -4,7 +4,7 @@
 
 This document defines the initial conceptual architecture. It separates durable workflow concepts from the first execution technology so that a future implementation can replace PowerShell without redefining the core contracts. The [core workflow contracts](docs/contracts/README.md) are normative for lifecycle, identity, authorization, evidence, and failure semantics; this document supplies their architectural context.
 
-The architecture is proposed, not certified. The repository contains normative contracts, a versioned configuration and trust component, a legacy sample configuration, and six experimental PowerShell scripts. Definitive commit-bound evidence remains deferred to FORJA-005.
+The architecture is proposed, not certified. The repository contains normative contracts, a versioned configuration and trust component, a candidate-bound validation/evidence component, a legacy sample configuration, and six experimental PowerShell scripts. Provider publication, merge verification, release, and cleanup remain deferred.
 
 The initial Git and repository identity component implements explicit native Git context, bounded GitHub identity, replacement-disabled exact ref/commit checks, subject-bound base selection, conservative path observations, and independent registered/actual worktree observations. Its supported and unsupported boundaries are documented in the [Git and repository identity model](docs/solo/git-identity.md). Task-start mutation, publication, merge verification, cleanup, and operational dogfooding remain unavailable.
 
@@ -38,9 +38,9 @@ Identity checks are contextual. For example, an upstream ref name shows configur
 
 ### Validation evidence
 
-Validation produces evidence about an exact subject, normally a repository and commit. At minimum, consumers need to know what was checked, by which command or mechanism, when, under which relevant environment, with what outcome, and whether evidence is stale or incomplete. PASS, FAIL, NOT RUN, and NOT APPLICABLE must remain distinct.
+Validation produces evidence about an exact subject, normally a repository and commit. FORJA-005 implements versioned local evidence v1 with canonical serialization, strict runtime validation, explicit applicability, bounded storage, and shareable-summary disclosure. Evidence integrity is a digest, not authentication, human authorization, or tamper resistance. PASS, FAIL, NOT RUN, and NOT APPLICABLE remain distinct.
 
-The final evidence structure, serialization, retention, and signing policy are open for FORJA-005. Syntax parsing is evidence of parseability only; it is not functional verification.
+The v1 evidence structure, serialization, bounded local retention, and disclosure policy are implemented by FORJA-005; signing and authentication remain outside scope. Syntax parsing is evidence of parseability only; it is not functional verification.
 
 ### Human authorization boundaries
 
@@ -58,7 +58,7 @@ The initial GitHub adapter uses an explicit read-only API repository target and 
 
 Configuration has two conceptual classes: declarative policy and executable instructions. Any field capable of selecting or constructing a command, script, path, provider action, or approval rule is trust-sensitive. Configuration must be reviewed at the exact commit before execution and must not silently expand authority.
 
-FORJA configuration v2 defines the schema, strict validation, structured command model, deterministic configuration and plan identities, external per-plan authorization, preview, and guarded invocation. The root JSON file remains a legacy v1 sample. The [configuration schema and trust model](docs/solo/configuration.md) documents the implemented boundary and limitations; FORJA-005 owns its integration with commit-bound validation evidence.
+FORJA configuration v2 defines the schema, strict validation, structured command model, deterministic configuration and plan identities, external per-plan authorization, preview, and guarded invocation. The root JSON file remains a legacy v1 sample. The [configuration schema and trust model](docs/solo/configuration.md) documents the implemented boundary and limitations; FORJA-005 integrates it with commit-bound validation evidence.
 
 ## Task lifecycle
 
@@ -83,7 +83,7 @@ Remote-tracking refs must be treated as cached observations. Closure cannot equa
 
 ## Open decisions
 
-- Definitive evidence schemas and a machine-readable workflow representation.
+- Provider evidence extensions, authenticated retention/signing, and a machine-readable workflow representation.
 - Canonical repository identity across remote URL aliases, forks, and provider transfers.
 - Supported merge-verification strategies and evidence retention.
 - Persistent authorization, caller authentication, replay resistance across processes, and indirect executable dependency identity.
