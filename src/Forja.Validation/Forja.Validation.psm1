@@ -77,7 +77,7 @@ function Test-ForjaValidationSubject {
             $condition = if (Test-ForjaValidationHasProperty $check 'SuccessCondition') { Get-ForjaValidationProperty $check 'SuccessCondition' } else { Get-ForjaValidationProperty $check 'successCondition' }
             if ($id -isnot [string] -or [string]::IsNullOrWhiteSpace($id) -or -not $ids.Add($id)) { $errors.Add("RequiredChecks[$i] has an invalid or duplicate Id") }
             if (($order -isnot [int] -and $order -isnot [long]) -or $order -ne $i) { $errors.Add("RequiredChecks[$i] has an invalid Order") }
-            if ($condition -isnot [string] -or [string]::IsNullOrWhiteSpace($condition)) { $errors.Add("RequiredChecks[$i] has an invalid SuccessCondition") }
+            if ($condition -isnot [string] -or $condition -cne 'exitCode == 0') { $errors.Add("RequiredChecks[$i] has an unsupported SuccessCondition") }
         }
     }
     $auth = Get-ForjaValidationProperty $Subject 'AuthorizationReference'
@@ -111,7 +111,7 @@ function Get-ForjaValidationEnvironment {
 }
 
 function Get-ForjaValidationDependencies {
-    param([Parameter(Mandatory)]$Subject)
+    param([Parameter(Mandatory)]$Subject, [switch]$ExpectedOnly)
 
     $dependencies = @()
     if (-not (Test-ForjaValidationHasProperty $Subject 'Dependencies')) { throw [System.IO.InvalidDataException]::new('A complete explicit dependency inventory is required.') }
@@ -127,10 +127,10 @@ function Get-ForjaValidationDependencies {
         if ($path -isnot [string] -or [string]::IsNullOrWhiteSpace($path) -or $path.Contains([char]0) -or -not [System.IO.Path]::IsPathFullyQualified($path) -or $expectedDigest -isnot [string] -or $expectedDigest -notmatch '\A[0-9a-f]{64}\z' -or $kind -isnot [string] -or $kind -notin @('RepositoryFile', 'ExternalFile')) { throw [System.InvalidDataException]::new('Supported dependencies require an absolute path, lowercase SHA-256 digest, and RepositoryFile or ExternalFile kind.') }
         $resolved = [System.IO.Path]::GetFullPath($path)
         if (-not $paths.Add($resolved)) { throw [System.InvalidDataException]::new('Supported dependency paths must be unique.') }
-        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw [System.IO.FileNotFoundException]::new("Supported dependency is unavailable: $resolved") }
         $contained = Test-ForjaValidationPathWithin -Path $resolved -Root $Subject.WorktreePath
         if (($kind -ceq 'RepositoryFile') -ne $contained) { throw [System.InvalidDataException]::new('Dependency kind does not match the selected task worktree containment.') }
-        $actualDigest = Get-ForjaSha256 -Path $resolved
+        if (-not $ExpectedOnly -and -not (Test-Path -LiteralPath $resolved -PathType Leaf)) { throw [System.IO.FileNotFoundException]::new("Supported dependency is unavailable: $resolved") }
+        $actualDigest = if ($ExpectedOnly) { $expectedDigest } else { Get-ForjaSha256 -Path $resolved }
         $observed.Add([ordered]@{ path = $resolved; sha256 = $actualDigest; kind = $kind })
     }
     return @($observed)
@@ -157,27 +157,33 @@ function Get-ForjaValidationUnsupportedCommandReason {
     )
 
     $executableName = [System.IO.Path]::GetFileNameWithoutExtension([string]$Command.ResolvedExecutable).ToLowerInvariant()
-    if ($executableName -notin @('pwsh', 'powershell')) { return 'UnsupportedValidationExecutable' }
+    if ($executableName -cne 'pwsh') { return 'UnsupportedValidationExecutable' }
     $arguments = @($Command.Arguments)
-    $hasFileInput = $false
-    for ($i = 0; $i -lt $arguments.Count; $i++) {
-        $argument = [string]$arguments[$i]
-        if ($argument -in @('-EncodedCommand', '-e', '-EncodedArguments', '-ea')) { return 'UnsupportedEncodedInterpreterInput' }
-        if ($argument -in @('-Command', '-c', '--Command')) { return 'UnsupportedInterpreterCommandInput' }
-        if ($argument -in @('-File', '-f')) {
-            if ($i + 1 -ge $arguments.Count) { return 'IncompleteInterpreterFileInput' }
-            $inputPath = [string]$arguments[$i + 1]
-            if (-not [System.IO.Path]::IsPathFullyQualified($inputPath)) { $inputPath = Join-Path $Subject.WorktreePath $inputPath }
-            $inputPath = [System.IO.Path]::GetFullPath($inputPath)
-            $declared = @($Subject.Dependencies | Where-Object { [System.IO.Path]::GetFullPath([string](Get-ForjaValidationProperty $_ 'Path')) -ceq $inputPath })
-            if ($declared.Count -eq 0) { return 'UndeclaredInterpreterFileInput' }
-            $expectedKind = if (Test-ForjaValidationPathWithin -Path $inputPath -Root $Subject.WorktreePath) { 'RepositoryFile' } else { 'ExternalFile' }
-            if ((Get-ForjaValidationProperty $declared[0] 'Kind') -cne $expectedKind) { return 'DependencyKindMismatch' }
-            $hasFileInput = $true
-            continue
-        }
+    $startupOptions = @('-NoLogo', '-NoProfile', '-NonInteractive')
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $index = 0
+    while ($index -lt $arguments.Count -and $arguments[$index] -in $startupOptions) {
+        if (-not $seen.Add([string]$arguments[$index])) { return 'DuplicateInterpreterStartupOption' }
+        $index++
     }
-    if (-not ($hasFileInput -or $arguments -contains '--version')) { return 'UnsupportedInterpreterInput' }
+    if ($index -ge $arguments.Count) { return 'UnsupportedInterpreterInput' }
+    $mode = [string]$arguments[$index]
+    if ($mode -in @('-EncodedCommand','-e','-EncodedArguments','-ea')) { return 'UnsupportedEncodedInterpreterInput' }
+    if ($mode -in @('-Command','-c','--Command','-CommandWithArgs')) { return 'UnsupportedInterpreterCommandInput' }
+    if ($mode -ceq '--version') {
+        if ($index -ne $arguments.Count - 1) { return 'UnsupportedInterpreterInput' }
+        return $null
+    }
+    if ($mode -notin @('-File','-f')) { return 'UnsupportedInterpreterInput' }
+    if ($index + 1 -ge $arguments.Count) { return 'IncompleteInterpreterFileInput' }
+    $inputPath = [string]$arguments[$index + 1]
+    if (-not [System.IO.Path]::IsPathFullyQualified($inputPath)) { return 'RelativeInterpreterFileInput' }
+    $inputPath = [System.IO.Path]::GetFullPath($inputPath)
+    $comparison = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $declared = @($Subject.Dependencies | Where-Object { [string]::Equals([System.IO.Path]::GetFullPath([string](Get-ForjaValidationProperty $_ 'Path')), $inputPath, $comparison) })
+    if ($declared.Count -ne 1) { return 'UndeclaredInterpreterFileInput' }
+    $expectedKind = if (Test-ForjaValidationPathWithin -Path $inputPath -Root $Subject.WorktreePath) { 'RepositoryFile' } else { 'ExternalFile' }
+    if ((Get-ForjaValidationProperty $declared[0] 'Kind') -cne $expectedKind) { return 'DependencyKindMismatch' }
     return $null
 }
 
@@ -271,10 +277,10 @@ function Get-ForjaValidationSubjectObservation {
             $unsupportedReason = Get-ForjaValidationUnsupportedCommandReason -Command $command -Subject $Subject
             if ($null -ne $unsupportedReason) { return Get-ForjaValidationObservationSummary $Subject 'Unavailable' $unsupportedReason $configuration.ConfigurationDigest $plan.PlanDigest $emptyDependencyDigest $repository $worktree $candidate }
         }
-        $dependencies = @(Get-ForjaValidationDependencies -Subject $Subject)
+        try { $dependencies = @(Get-ForjaValidationDependencies -Subject $Subject) }
+        catch [System.IO.FileNotFoundException] { return Get-ForjaValidationObservationSummary $Subject 'Unavailable' 'SupportedDependencyUnavailable' $configuration.ConfigurationDigest $plan.PlanDigest $emptyDependencyDigest $repository $worktree $candidate }
         $dependencyDigest = Get-ForjaObjectIdentity -InputObject $dependencies
-        $expectedDependencies = @()
-        if (Test-ForjaValidationHasProperty $Subject 'Dependencies') { $expectedDependencies = @(Get-ForjaValidationProperty $Subject 'Dependencies' | ForEach-Object { [ordered]@{ path = [System.IO.Path]::GetFullPath((Get-ForjaValidationProperty $_ 'Path')); sha256 = (Get-ForjaValidationProperty $_ 'Sha256'); kind = (Get-ForjaValidationProperty $_ 'Kind') } }) }
+        $expectedDependencies = @(Get-ForjaValidationDependencies -Subject $Subject -ExpectedOnly)
         if ((Get-ForjaObjectIdentity -InputObject $expectedDependencies) -ne $dependencyDigest) { return Get-ForjaValidationObservationSummary $Subject 'Changed' 'SupportedDependencyIdentityChanged' $configuration.ConfigurationDigest $plan.PlanDigest $dependencyDigest $repository $worktree $candidate }
         return Get-ForjaValidationObservationSummary $Subject 'Current' 'ValidationSubjectCurrent' $configuration.ConfigurationDigest $plan.PlanDigest $dependencyDigest $repository $worktree $candidate
     }
@@ -312,7 +318,7 @@ function ConvertTo-ForjaEvidenceSubject {
         }
     }))
     $auth = $Subject.AuthorizationReference
-    $dependencies = @(Get-ForjaValidationDependencies -Subject $Subject)
+    $dependencies = @(Get-ForjaValidationDependencies -Subject $Subject -ExpectedOnly)
     [ordered]@{
         repository = [ordered]@{ repositoryRoot = [System.IO.Path]::GetFullPath($Subject.RepositoryRoot); commonGitDirectory = [System.IO.Path]::GetFullPath($Subject.CommonGitDirectory); objectFormat = 'sha1'; observationSource = 'LocalGit' }
         worktree = [ordered]@{ path = [System.IO.Path]::GetFullPath($Subject.WorktreePath); branchRef = $Subject.BranchRef; registeredPath = [System.IO.Path]::GetFullPath($Subject.WorktreePath); actualPath = [System.IO.Path]::GetFullPath($Subject.WorktreePath); fileSafety = 'CleanIncludingIgnored' }
@@ -493,7 +499,9 @@ function Invoke-ForjaValidation {
     $verification = if (-not $hasMutationOrUncertainty -and $execution.Outcome -ceq 'SUCCEEDED_VERIFIED' -and $allPass) { 'PASS' } elseif (-not $hasMutationOrUncertainty -and $hasFailure) { 'FAIL' } else { 'BLOCKED' }
     $validity = if ($hasMutationOrUncertainty) { 'STALE' } elseif ($verification -eq 'BLOCKED') { 'INCOMPLETE' } else { 'CURRENT' }
     $aggregate = [ordered]@{ verification = $verification; operationOutcome = $execution.Outcome; evidenceValidity = $validity; applicable = ($validity -eq 'CURRENT'); reason = if ($verification -eq 'PASS') { 'AllRequiredChecksPassedAgainstCurrentSubject' } elseif ($hasFailure) { 'RequiredCheckFailed' } elseif ($finalObservation.Status -in @('Changed','Refused','Unavailable')) { [string]$finalObservation.Reason } elseif ($hasMutationOrUncertainty) { 'SubjectChangedOrExecutionUncertain' } else { [string]$execution.Reason } }
-    $evidence = New-ForjaEvidence -ValidationSubject $subjectEvidence -Environment $environment -FinalObservation (ConvertTo-ForjaEvidenceObservation $finalObservation) -Timestamps ([ordered]@{ startedAtUtc = $startedAt; endedAtUtc = $endedAt }) -Checks $checks.ToArray() -Aggregate $aggregate -Diagnostics $diagnostics.ToArray() -Limitations @('Observations are point-in-time and do not provide continuous mutation monitoring.', 'Child processes, network state, generated artifacts, and arbitrary interpreter dependencies are outside the supported dependency boundary.') -UnavailableDependencies @()
+    $unavailableDependencies = @()
+    if ($initialObservation.Reason -ceq 'SupportedDependencyUnavailable' -or $finalObservation.Reason -ceq 'SupportedDependencyUnavailable' -or @($boundaryEvents | Where-Object { $_.Observation.Reason -ceq 'SupportedDependencyUnavailable' }).Count -gt 0) { $unavailableDependencies = @('SupportedDependencyUnavailable') }
+    $evidence = New-ForjaEvidence -ValidationSubject $subjectEvidence -Environment $environment -FinalObservation (ConvertTo-ForjaEvidenceObservation $finalObservation) -Timestamps ([ordered]@{ startedAtUtc = $startedAt; endedAtUtc = $endedAt }) -Checks $checks.ToArray() -Aggregate $aggregate -Diagnostics $diagnostics.ToArray() -Limitations @('Observations are point-in-time and do not provide continuous mutation monitoring.', 'Child processes, network state, generated artifacts, and arbitrary interpreter dependencies are outside the supported dependency boundary.') -UnavailableDependencies $unavailableDependencies
     $persistence = [pscustomobject]@{ Persisted = $false; Reason = 'NotRequested'; Path = $null }
     if (-not [string]::IsNullOrWhiteSpace($EvidencePath)) { $persistence = Save-ForjaEvidence -Evidence $evidence -Path $EvidencePath }
     [pscustomobject]@{ Outcome = $execution.Outcome; VerificationStatus = $verification; Reason = $aggregate.reason; Evidence = $evidence; EvidenceDigest = $evidence.integrity.evidenceDigest; Persistence = $persistence; DurableEvidence = [bool]$persistence.Persisted; Errors = @() }

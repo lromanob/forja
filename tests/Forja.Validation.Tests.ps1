@@ -43,12 +43,16 @@ BeforeAll {
     }
 
     function New-ValidationFixture {
-        param([object[]]$Commands = @((New-TestCommand -Id 'version' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '--version'))))
+        param(
+            [object[]]$Commands = @((New-TestCommand -Id 'version' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '--version'))),
+            [scriptblock]$CommandsForRoot
+        )
         $root = Join-Path $TestDrive ('repo-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $root | Out-Null
         Invoke-TestGit $root @('init', '-b', 'main') | Out-Null
         Invoke-TestGit $root @('config', 'user.email', 'forja-tests@example.invalid') | Out-Null
         Invoke-TestGit $root @('config', 'user.name', 'FORJA Tests') | Out-Null
+        if ($null -ne $CommandsForRoot) { $Commands = @(& $CommandsForRoot $root) }
         $configPath = Join-Path $root 'forja.config.json'
         Write-TestV2Configuration -Path $configPath -Code $Commands
         Set-Content -LiteralPath (Join-Path $root 'tracked.txt') -Value 'original' -NoNewline
@@ -88,6 +92,54 @@ BeforeAll {
             Dependencies = @($declaredDependencies)
         }
         [pscustomobject]@{ Root = $root; ConfigPath = $configPath; Repository = $repository; Commit = $commit; Record = $record; Plan = $plan; Authorization = $authorization; Subject = $subject }
+    }
+
+    function Update-TestEvidenceDigests {
+        param([Parameter(Mandatory)]$Evidence)
+        foreach ($observation in @($Evidence.finalObservation) + @($Evidence.checks | ForEach-Object { @($_.preObservation, $_.postObservation) })) {
+            if ($null -eq $observation) { continue }
+            $observation.subjectDigest = $null
+            $observation.subjectDigest = Get-ForjaObjectIdentity -InputObject $observation
+        }
+        $evidenceModule = Get-Module Forja.Evidence
+        & $evidenceModule { param($value) $value.integrity.evidenceDigest = Get-ForjaEvidenceDigest -Evidence $value } $Evidence
+    }
+
+    function New-TestValidEvidence {
+        $fixtureRoot = 'C:\fixture'
+        $shaA = 'a' * 40
+        $shaB = 'b' * 40
+        $configurationDigest = 'c' * 64
+        $planDigest = 'd' * 64
+        $definition = [ordered]@{ id = 'check'; order = 0; successCondition = 'exitCode == 0' }
+        $gitDirectory = 'C:\fixture\.git'
+        $subject = [ordered]@{
+            repository = [ordered]@{ repositoryRoot = $fixtureRoot; commonGitDirectory = $gitDirectory; objectFormat = 'sha1'; observationSource = 'LocalGit' }
+            worktree = [ordered]@{ path = $fixtureRoot; branchRef = 'refs/heads/feature/example'; registeredPath = $fixtureRoot; actualPath = $fixtureRoot; fileSafety = 'CleanIncludingIgnored' }
+            task = [ordered]@{ id = 'FORJA-005'; owner = 'fixture-owner'; scopeRevision = 'scope-1' }
+            candidate = [ordered]@{ commit = $shaA; tree = $shaB }
+            configuration = [ordered]@{ path = 'C:\fixture\forja.config.json'; digest = $configurationDigest }
+            plan = [ordered]@{ digest = $planDigest; identity = 'ForjaExecutionPlan/v1' }
+            dependencies = @(); category = 'Code'
+            requiredChecks = @([ordered]@{ id = 'check'; order = 0; successCondition = 'exitCode == 0'; definitionDigest = (Get-ForjaObjectIdentity -InputObject $definition) })
+            authorizationReference = [ordered]@{ authorizationId = [guid]::NewGuid().ToString('D'); action = 'ExecuteValidationPlan'; planDigest = $planDigest }
+        }
+        $now = [datetimeoffset]::UtcNow.ToString('o')
+        $observation = [ordered]@{
+            status = 'Current'; reason = 'ValidationSubjectCurrent'; observedAtUtc = $now; subjectDigest = $null
+            repository = [ordered]@{ status = 'SUCCEEDED_VERIFIED'; repositoryRoot = $fixtureRoot; commonGitDirectory = $gitDirectory; objectFormat = 'sha1' }
+            worktree = [ordered]@{ status = 'SUCCEEDED_VERIFIED'; identityMatches = $true; branchRef = 'refs/heads/feature/example'; head = $shaA; fileSafety = 'CleanIncludingIgnored'; trackedCount = 0; untrackedCount = 0; ignoredCount = 0; indexFlagCount = 0 }
+            candidate = [ordered]@{ status = 'SUCCEEDED_VERIFIED'; commit = $shaA; tree = $shaB; isCommit = $true }
+            configurationDigest = $configurationDigest; planDigest = $planDigest; dependencyDigest = (Get-ForjaObjectIdentity -InputObject @())
+        }
+        $observation.subjectDigest = Get-ForjaObjectIdentity -InputObject $observation
+        $check = [ordered]@{
+            id = 'check'; order = 0; successCondition = 'exitCode == 0'; outcome = 'PASS'; reason = 'ExitCodeZero'
+            preObservation = $observation
+            execution = [ordered]@{ processStarted = $true; executionStatus = 'Exited'; exitCode = 0; startedAtUtc = $now; endedAtUtc = $now; diagnosticReference = $null }
+            postObservation = $observation
+        }
+        New-ForjaEvidence -ValidationSubject $subject -Environment ([ordered]@{ powershellVersion = '7.5'; osDescription = 'Windows'; gitPath = 'C:\git.exe'; gitSha256 = ('e' * 64); gitVersion = 'git version' }) -FinalObservation $observation -Timestamps ([ordered]@{ startedAtUtc = $now; endedAtUtc = $now }) -Checks @($check) -Aggregate ([ordered]@{ verification = 'PASS'; operationOutcome = 'SUCCEEDED_VERIFIED'; evidenceValidity = 'CURRENT'; applicable = $true; reason = 'AllRequiredChecksPassedAgainstCurrentSubject' })
     }
 }
 
@@ -275,6 +327,35 @@ Describe 'FORJA candidate-bound validation and evidence' {
         $save.Reason | Should -Be 'StoragePathHasReparsePoint'
     }
 
+    It 'refuses evidence storage in the main and sibling linked worktrees of a disposable repository' -Tag 'CR-FINAL-004' {
+        $fixture = New-ValidationFixture
+        $linkedA = Join-Path $TestDrive 'storage-linked-a'
+        $linkedB = Join-Path $TestDrive 'storage-linked-b'
+        Invoke-TestGit $fixture.Root @('worktree','add','-b','feature/storage-a',$linkedA,'HEAD') | Out-Null
+        Invoke-TestGit $fixture.Root @('worktree','add','-b','feature/storage-b',$linkedB,'HEAD') | Out-Null
+        $repository = Get-ForjaRepositoryIdentity -RepositoryPath $linkedA
+        $commit = Get-ForjaGitCommitObservation -RepositoryPath $linkedA -Commit (Invoke-TestGit $linkedA @('rev-parse','HEAD'))
+        $record = Import-ForjaConfiguration -Path (Join-Path $linkedA 'forja.config.json')
+        $plan = New-ForjaExecutionPlan -ConfigurationRecord $record -RepositoryRoot $linkedA -Category Code
+        $grant = New-ForjaPlanAuthorization -Decision Approved -PlanDigest $plan.PlanDigest -ConfigurationDigest $record.ConfigurationDigest -Grantor 'fixture-owner'
+        $subject = [pscustomobject]@{
+            RepositoryRoot = $repository.RepositoryRoot; CommonGitDirectory = $repository.GitCommonDirectory; WorktreePath = $linkedA
+            BranchRef = 'refs/heads/feature/storage-a'; CandidateCommit = $commit.Commit; CommitTree = $commit.Tree
+            TaskId = 'FORJA-005'; Owner = 'fixture-owner'; ScopeRevision = 'storage-test'
+            ConfigurationDigest = $record.ConfigurationDigest; PlanDigest = $plan.PlanDigest; Category = 'Code'
+            RequiredChecks = @([pscustomobject]@{ Id = $plan.Commands[0].Id; Order = 0; SuccessCondition = 'exitCode == 0' })
+            AuthorizationReference = [pscustomobject]@{ AuthorizationId = $grant.AuthorizationId; Action = 'ExecuteValidationPlan'; PlanDigest = $plan.PlanDigest }
+            Dependencies = @()
+        }
+        $result = Invoke-ForjaValidation -ConfigurationPath (Join-Path $linkedA 'forja.config.json') -RepositoryRoot $linkedA -Category Code -ExpectedSubject $subject -Authorization $grant
+        $result.VerificationStatus | Should -Be 'PASS'
+        foreach ($checkout in @($fixture.Root,$linkedA,$linkedB)) {
+            $destination = Join-Path $checkout 'forja-evidence-probe.json'
+            (Save-ForjaEvidence -Evidence $result.Evidence -Path $destination).Reason | Should -Be 'StorageInsideValidatedRepository'
+            $destination | Should -Not -Exist
+        }
+    }
+
     It 'refuses arbitrary PowerShell command strings before native start' {
         $marker = Join-Path $TestDrive 'unsupported-command-marker.txt'
         $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'unsupported-command' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "Set-Content -LiteralPath '$marker' -Value started")))
@@ -286,13 +367,158 @@ Describe 'FORJA candidate-bound validation and evidence' {
     }
 
     It 'rejects a repository file declared as an external dependency' {
-        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'wrong-kind' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', 'forja.config.json')))
-        $fixture.Subject.Dependencies = @([pscustomobject]@{ Path = (Join-Path $fixture.Root 'forja.config.json'); Sha256 = (Get-ForjaSha256 -Path (Join-Path $fixture.Root 'forja.config.json')); Kind = 'ExternalFile' })
+        $fixture = New-ValidationFixture -CommandsForRoot { param($root) New-TestCommand -Id 'wrong-kind' -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $root 'tracked.txt')) }
+        $fixture.Subject.Dependencies = @([pscustomobject]@{ Path = (Join-Path $fixture.Root 'tracked.txt'); Sha256 = (Get-ForjaSha256 -Path (Join-Path $fixture.Root 'tracked.txt')); Kind = 'ExternalFile' })
         $fixture.Subject.RequiredChecks[0].Id | Should -Be 'wrong-kind'
         $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
         $result.Outcome | Should -Be 'BLOCKED'
         $result.Reason | Should -Be 'DependencyKindMismatch'
         $result.VerificationStatus | Should -Not -Be 'PASS'
         $result.Evidence | Should -BeNullOrEmpty
+    }
+
+    It 'rejects digest-consistent aggregate PASS with <_>' -Tag 'CR-FINAL-001' -ForEach @('repository refusal', 'worktree refusal', 'identity mismatch', 'unsafe files', 'subject unsafe file safety', 'tracked changes', 'untracked files', 'ignored files', 'index flags', 'candidate refusal', 'noncommit candidate', 'missing authorization ID', 'missing authorization plan', 'registered path mismatch', 'actual path mismatch', 'branch mismatch', 'head mismatch', 'tree mismatch', 'configuration mismatch') {
+        $case = $_
+        $valid = New-TestValidEvidence
+        $evidence = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence $valid)
+        $observations = @($evidence.finalObservation, $evidence.checks[0].preObservation, $evidence.checks[0].postObservation)
+        switch ($case) {
+            'repository refusal' { foreach ($observation in $observations) { $observation.repository.status = 'REFUSED' } }
+            'worktree refusal' { foreach ($observation in $observations) { $observation.worktree.status = 'REFUSED' } }
+            'identity mismatch' { foreach ($observation in $observations) { $observation.worktree.identityMatches = $false } }
+            'unsafe files' { foreach ($observation in $observations) { $observation.worktree.fileSafety = 'BlockedByFileState' } }
+            'subject unsafe file safety' { $evidence.validationSubject.worktree.fileSafety = 'BlockedByFileState' }
+            'tracked changes' { foreach ($observation in $observations) { $observation.worktree.trackedCount = 1 } }
+            'untracked files' { foreach ($observation in $observations) { $observation.worktree.untrackedCount = 1 } }
+            'ignored files' { foreach ($observation in $observations) { $observation.worktree.ignoredCount = 1 } }
+            'index flags' { foreach ($observation in $observations) { $observation.worktree.indexFlagCount = 1 } }
+            'candidate refusal' { foreach ($observation in $observations) { $observation.candidate.status = 'REFUSED' } }
+            'noncommit candidate' { foreach ($observation in $observations) { $observation.candidate.isCommit = $false } }
+            'missing authorization ID' { $evidence.validationSubject.authorizationReference.authorizationId = $null }
+            'missing authorization plan' { $evidence.validationSubject.authorizationReference.planDigest = $null }
+            'registered path mismatch' { $evidence.validationSubject.worktree.registeredPath = 'C:\other' }
+            'actual path mismatch' { $evidence.validationSubject.worktree.actualPath = 'C:\other' }
+            'branch mismatch' { foreach ($observation in $observations) { $observation.worktree.branchRef = 'refs/heads/feature/other' } }
+            'head mismatch' { foreach ($observation in $observations) { $observation.worktree.head = ('f' * 40) } }
+            'tree mismatch' { foreach ($observation in $observations) { $observation.candidate.tree = ('f' * 40) } }
+            'configuration mismatch' { foreach ($observation in $observations) { $observation.configurationDigest = ('f' * 64) } }
+        }
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeFalse
+        if ($case -notin @('registered path mismatch','actual path mismatch','branch mismatch','head mismatch','tree mismatch','configuration mismatch')) {
+            $schemaPath = Join-Path $PSScriptRoot '..\schemas\forja-evidence-v1.schema.json'
+            (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath) | Should -BeFalse
+        }
+    }
+
+    It 'rejects PASS when the <_> observation alone records a refused worktree' -Tag 'CR-FINAL-001' -ForEach @('pre','post','final') {
+        $valid = New-TestValidEvidence
+        $evidence = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence $valid)
+        $observation = switch ($_) {
+            'pre' { $evidence.checks[0].preObservation }
+            'post' { $evidence.checks[0].postObservation }
+            'final' { $evidence.finalObservation }
+        }
+        $observation.worktree.status = 'REFUSED'
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeFalse
+        $schemaPath = Join-Path $PSScriptRoot '..\schemas\forja-evidence-v1.schema.json'
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath) | Should -BeFalse
+    }
+
+    It 'refuses inline PowerShell input hidden behind a declared file argument' -Tag 'CR-FINAL-003' {
+        $marker = Join-Path $TestDrive 'inline-command-marker.txt'
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'inline-input' -Arguments @('-NoProfile','-NonInteractive','-CommandWithArgs',"Set-Content -LiteralPath '$marker' -Value started",'-File',$script:FailureFixture)))
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+        $marker | Should -Not -Exist
+    }
+
+    It 'refuses a relative PowerShell file operand before process start' -Tag 'CR-FINAL-003' {
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'relative-file' -Arguments @('-NoProfile','-File','forja.config.json')))
+        $fixture.Subject.Dependencies = @([pscustomobject]@{ Path = $fixture.ConfigPath; Sha256 = (Get-ForjaSha256 -Path $fixture.ConfigPath); Kind = 'RepositoryFile' })
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+    }
+
+    It 'refuses an undeclared absolute PowerShell file before process start' -Tag 'CR-FINAL-003' {
+        $marker = Join-Path $TestDrive 'undeclared-file-marker.txt'
+        $scriptPath = Join-Path $TestDrive 'undeclared-input.ps1'
+        Set-Content -LiteralPath $scriptPath -Value "Set-Content -LiteralPath '$marker' -Value started" -NoNewline
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'undeclared-file' -Arguments @('-NoProfile','-File',$scriptPath)))
+        $fixture.Subject.Dependencies = @()
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+        $result.Evidence.checks[0].execution.processStarted | Should -BeFalse
+        $marker | Should -Not -Exist
+    }
+
+    It 'refuses unsupported PowerShell startup grammar: <Name>' -Tag 'CR-FINAL-003' -ForEach @(
+        @{ Name = 'abbreviated inline command'; Invocation = @('-NoProfile','-C','Write-Output hidden','--version') },
+        @{ Name = 'version with trailing input'; Invocation = @('--version','-File',(Join-Path $PSScriptRoot 'fixtures/exit-with-code.ps1')) },
+        @{ Name = 'unsupported startup switch'; Invocation = @('-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'fixtures/exit-with-code.ps1'),'0') },
+        @{ Name = 'duplicate startup switch'; Invocation = @('-NoProfile','-NoProfile','--version') },
+        @{ Name = 'missing file operand'; Invocation = @('-NoProfile','-File') }
+    ) {
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'unsupported-startup' -Arguments $Invocation))
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+        $result.Evidence.checks[0].execution.processStarted | Should -BeFalse
+    }
+
+    It 'supports the exact -f form and treats arguments after its operand as script arguments' -Tag 'CR-FINAL-003' {
+        $scriptPath = Join-Path $TestDrive 'supported-input.ps1'
+        Set-Content -LiteralPath $scriptPath -Value "Write-Output 'supported'" -NoNewline
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'supported-file' -Arguments @('-NoProfile','-NonInteractive','-f',$scriptPath,'-CommandWithArgs')))
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        $result.VerificationStatus | Should -Be 'PASS'
+    }
+
+    It 'preserves ordered NOT RUN evidence when a declared dependency is unavailable' -Tag 'CR-FINAL-005' {
+        $fixture = New-ValidationFixture
+        $missing = Join-Path $TestDrive 'missing-dependency.ps1'
+        $fixture.Subject.Dependencies = @([pscustomobject]@{ Path = $missing; Sha256 = ('a' * 64); Kind = 'ExternalFile' })
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'BLOCKED'
+        $result.Evidence | Should -Not -BeNullOrEmpty
+        $result.Evidence.validationSubject.dependencies[0].sha256 | Should -Be ('a' * 64)
+        $result.Evidence.checks[0].outcome | Should -Be 'NOT RUN'
+        $result.Evidence.checks[0].execution.processStarted | Should -BeFalse
+        $result.Evidence.unavailableDependencies | Should -Contain 'SupportedDependencyUnavailable'
+    }
+
+    It 'preserves an uncertain first check and unreached second check after a dependency disappears' -Tag 'CR-FINAL-005' {
+        $dependency = Join-Path $TestDrive 'disappearing-dependency.txt'
+        Set-Content -LiteralPath $dependency -Value 'present' -NoNewline
+        $remover = Join-Path $TestDrive 'remove-disposable-dependency.ps1'
+        Set-Content -LiteralPath $remover -Value 'param([string]$Path) Remove-Item -LiteralPath $Path' -NoNewline
+        $commands = @(
+            (New-TestCommand -Id 'remove-dependency' -Arguments @('-NoProfile','-File',$remover,$dependency)),
+            (New-TestCommand -Id 'unreached' -Arguments @('--version'))
+        )
+        $fixture = New-ValidationFixture -Commands $commands
+        $fixture.Subject.Dependencies += [pscustomobject]@{ Path = $dependency; Sha256 = (Get-ForjaSha256 -Path $dependency); Kind = 'ExternalFile' }
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'UNKNOWN'
+        $result.VerificationStatus | Should -Be 'BLOCKED'
+        $result.Evidence.checks[0].outcome | Should -Be 'PASS'
+        $result.Evidence.checks[1].outcome | Should -Be 'NOT RUN'
+        $result.Evidence.checks[1].execution.processStarted | Should -BeFalse
+        $result.Evidence.unavailableDependencies | Should -Contain 'SupportedDependencyUnavailable'
+    }
+
+    It 'refuses an unsupported expected success condition before starting a process' -Tag 'CR-FINAL-005' {
+        $marker = Join-Path $TestDrive 'unsupported-condition-marker.txt'
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'condition' -Arguments @('-NoProfile','-File',$script:ReadFileFixture,(Join-Path $TestDrive 'input.txt'),$marker)))
+        $fixture.Subject.RequiredChecks[0].SuccessCondition = 'always'
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'REFUSED'
+        $result.VerificationStatus | Should -Be 'BLOCKED'
+        $marker | Should -Not -Exist
     }
 }

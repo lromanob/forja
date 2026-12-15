@@ -45,6 +45,24 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": { "required": ["aggregate"], "properties": { "aggregate": { "required": ["verification"], "properties": { "verification": { "const": "PASS" } } } } },
+      "then": {
+        "properties": {
+          "validationSubject": {
+            "properties": {
+              "repository": { "properties": { "observationSource": { "const": "LocalGit" } } },
+              "worktree": { "properties": { "fileSafety": { "const": "CleanIncludingIgnored" } } },
+              "authorizationReference": { "properties": { "authorizationId": { "$ref": "#/$defs/guid" }, "planDigest": { "$ref": "#/$defs/sha256" } } }
+            }
+          },
+          "finalObservation": { "$ref": "#/$defs/passObservation" },
+          "checks": { "items": { "properties": { "preObservation": { "$ref": "#/$defs/passObservation" }, "postObservation": { "$ref": "#/$defs/passObservation" } } } }
+        }
+      }
+    }
+  ],
   "$defs": {
     "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
@@ -109,6 +127,19 @@
         "candidate": { "type": "object", "additionalProperties": false, "required": ["status", "commit", "tree", "isCommit"], "properties": { "status": { "type": "string" }, "commit": { "type": "string" }, "tree": { "type": "string" }, "isCommit": { "type": "boolean" } } },
         "configurationDigest": { "$ref": "#/$defs/sha256" }, "planDigest": { "$ref": "#/$defs/sha256" }, "dependencyDigest": { "$ref": "#/$defs/sha256" }
       }
+    },
+    "passObservation": {
+      "allOf": [
+        { "$ref": "#/$defs/observation" },
+        {
+          "properties": {
+            "status": { "const": "Current" },
+            "repository": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" } } },
+            "worktree": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" }, "identityMatches": { "const": true }, "fileSafety": { "const": "CleanIncludingIgnored" }, "trackedCount": { "const": 0 }, "untrackedCount": { "const": 0 }, "ignoredCount": { "const": 0 }, "indexFlagCount": { "const": 0 } } },
+            "candidate": { "properties": { "status": { "const": "SUCCEEDED_VERIFIED" }, "isCommit": { "const": true } } }
+          }
+        }
+      ]
     },
     "execution": {
       "type": "object", "additionalProperties": false, "required": ["processStarted", "executionStatus", "exitCode", "startedAtUtc", "endedAtUtc", "diagnosticReference"],

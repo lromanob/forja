@@ -13,7 +13,8 @@ The supported dependency boundary is intentionally strict:
 - the resolved executable and its SHA-256 are covered by the execution plan;
 - a complete dependency array is required, including an explicit empty array when no file dependencies apply;
 - PowerShell `-File`/`-f` inputs must be named with an absolute path, `RepositoryFile` or `ExternalFile` kind, and SHA-256; repository files must resolve inside the selected task worktree;
-- only `--version` or `-File`/`-f` PowerShell invocation forms are supported; arbitrary `-Command` strings and encoded interpreter input are refused;
+- only the exact `-NoLogo`, `-NoProfile`, and `-NonInteractive` startup switches, followed by either a final `--version` or `-File`/`-f` with an absolute script path, are supported; duplicate, abbreviated, alternate, inline, encoded, and ambiguously placed startup inputs are refused;
+- arguments after the `-File`/`-f` script path belong to the script and are not interpreted as PowerShell startup switches;
 - `-File` inputs must be explicitly declared, and undeclared file inputs block validation;
 - arbitrary interpreter imports, child processes, network state, generated artifacts, and continuous mutation monitoring are not comprehensively discovered.
 
@@ -30,11 +31,15 @@ The check outcomes remain distinct:
 - `NOT RUN`: the check was applicable but was not started, including blocked, unavailable, interrupted, or later-unreached checks;
 - `NOT APPLICABLE`: supported only when a rule and rationale are recorded. The initial configured validation category treats every configured check as required, so it does not fabricate this outcome.
 
-Aggregate `PASS` additionally requires a complete nonempty required set, `SUCCEEDED_VERIFIED` operation outcome, current pre/post subject observations, and no unresolved mutation. A native nonzero exit remains check `FAIL` even when the surrounding operation is `UNKNOWN` or `PARTIAL`. An empty category is structurally valid configuration but is blocked at plan and validation boundaries and can never produce `PASS`.
+Aggregate `PASS` additionally requires a complete nonempty required set, a matching nonnull authorization reference, `SUCCEEDED_VERIFIED` operation outcome, successful repository/worktree/commit observations, clean tracked/untracked/ignored/index state, current pre/post/final subject observations, and no unresolved mutation. A native nonzero exit remains check `FAIL` even when the surrounding operation is `UNKNOWN` or `PARTIAL`. A missing declared dependency retains its expected identity and ordered `NOT RUN` checks in blocked evidence. An empty category is structurally valid configuration but is blocked at plan and validation boundaries and can never produce `PASS`.
 
 ## Freshness and storage
 
-`Test-ForjaEvidenceApplicability` compares a validated evidence record with the current subject and environment and applies a deterministic maximum age. Changed candidate, configuration, plan, dependency, or environment state makes evidence stale or inapplicable; historical evidence is not rewritten. `Save-ForjaEvidence` requires an absolute existing destination outside the validated worktree, common Git directory, and linked-worktree metadata, rejects reparse-point ancestors, refuses to overwrite an existing file, and verifies the persisted bytes before reporting durable evidence. The caller must pass the destination explicitly; publication is not performed. A failed write is not retried or deleted, so any possible partial persistence remains for inspection.
+`Test-ForjaEvidenceApplicability` compares a validated evidence record with the current subject and environment and applies a deterministic maximum age. Changed candidate, configuration, plan, dependency, or environment state makes evidence stale or inapplicable; historical evidence is not rewritten. `Save-ForjaEvidence` requires an absolute existing destination outside every verified registered checkout and the common Git directory, rejects reparse-point ancestors, refuses to overwrite an existing file, and verifies the persisted bytes before reporting durable evidence. If worktree registration or repository identity cannot be established, storage is blocked. The caller must pass the destination explicitly; publication is not performed. A failed write is not retried or deleted, so any possible partial persistence remains for inspection.
+
+## Public API compatibility
+
+Executable `Code` or `Docs` categories with no checks now cause `New-ForjaExecutionPlan` to throw instead of returning an empty plan. `Get-ForjaExecutionResultShareableSummary` now returns the allowlisted `ReasonCode` field in place of `Reason`; consumers of that summary must read the new field. These changes apply to the existing configuration and execution APIs as used by FORJA-005.
 
 Local evidence may retain bounded native diagnostics for investigation. `Get-ForjaEvidenceShareableSummary` exposes only an allowlisted summary: a validated task identifier, candidate, category, check order/outcome codes, aggregate state, timestamps, bounded controlled limitations, unavailable-dependency count, and evidence digest. Caller-controlled scope text, check identifiers, reasons, raw arguments, environment values, native output, credentials, and local configuration/worktree paths are omitted or reduced to controlled codes.
 

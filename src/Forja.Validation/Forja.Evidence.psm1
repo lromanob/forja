@@ -2,6 +2,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot '..\Forja.Configuration\Forja.Identity.psm1')
+Import-Module (Join-Path $PSScriptRoot '..\Forja.GitIdentity\Forja.GitIdentity.psm1')
 
 function New-ForjaEvidenceError {
     param([Parameter(Mandatory)][string]$Message)
@@ -159,11 +160,25 @@ function Assert-ForjaEvidenceObservationMatchesSubject {
     if ($null -eq $Observation) { throw (New-ForjaEvidenceError "Aggregate PASS requires an observation at $Path") }
     Assert-ForjaEvidenceObservation -Observation $Observation -Path $Path
     if ($Observation.status -cne 'Current' -or
+        $Observation.repository.status -cne 'SUCCEEDED_VERIFIED' -or
         $Observation.repository.repositoryRoot -cne $Subject.repository.repositoryRoot -or
         $Observation.repository.commonGitDirectory -cne $Subject.repository.commonGitDirectory -or
         $Observation.repository.objectFormat -cne $Subject.repository.objectFormat -or
+        $Subject.repository.observationSource -cne 'LocalGit' -or
+        $Subject.worktree.path -cne $Subject.worktree.registeredPath -or
+        $Subject.worktree.path -cne $Subject.worktree.actualPath -or
+        $Subject.worktree.fileSafety -cne 'CleanIncludingIgnored' -or
+        $Observation.worktree.status -cne 'SUCCEEDED_VERIFIED' -or
+        -not $Observation.worktree.identityMatches -or
         $Observation.worktree.branchRef -cne $Subject.worktree.branchRef -or
         $Observation.worktree.head -cne $Subject.candidate.commit -or
+        $Observation.worktree.fileSafety -cne 'CleanIncludingIgnored' -or
+        $Observation.worktree.trackedCount -ne 0 -or
+        $Observation.worktree.untrackedCount -ne 0 -or
+        $Observation.worktree.ignoredCount -ne 0 -or
+        $Observation.worktree.indexFlagCount -ne 0 -or
+        $Observation.candidate.status -cne 'SUCCEEDED_VERIFIED' -or
+        -not $Observation.candidate.isCommit -or
         $Observation.candidate.commit -cne $Subject.candidate.commit -or
         $Observation.candidate.tree -cne $Subject.candidate.tree -or
         $Observation.configurationDigest -cne $Subject.configuration.digest -or
@@ -303,6 +318,7 @@ function Assert-ForjaEvidenceShape {
     if ($Evidence.aggregate.applicable -and $Evidence.aggregate.evidenceValidity -cne 'CURRENT') { throw (New-ForjaEvidenceError 'Only CURRENT evidence can be applicable.') }
     if ($Evidence.aggregate.verification -ceq 'PASS' -and ($passCount -ne $Evidence.checks.Count -or $Evidence.aggregate.operationOutcome -cne 'SUCCEEDED_VERIFIED' -or $Evidence.aggregate.evidenceValidity -cne 'CURRENT' -or -not $Evidence.aggregate.applicable)) { throw (New-ForjaEvidenceError 'Aggregate PASS is contradictory to required check or applicability state.') }
     if ($Evidence.aggregate.verification -ceq 'PASS') {
+        if (-not (Test-ForjaEvidenceGuid $auth.authorizationId) -or $auth.planDigest -cne $subject.plan.digest) { throw (New-ForjaEvidenceError 'Aggregate PASS requires a matching authorization reference.') }
         Assert-ForjaEvidenceObservationMatchesSubject -Observation $Evidence.finalObservation -Subject $subject -Path '$.finalObservation'
         for ($i = 0; $i -lt $Evidence.checks.Count; $i++) {
             Assert-ForjaEvidenceObservationMatchesSubject -Observation $Evidence.checks[$i].preObservation -Subject $subject -Path "`$.checks[$i].preObservation"
@@ -491,7 +507,36 @@ function Save-ForjaEvidence {
     $parent = Split-Path -Parent $resolved
     if (-not (Test-Path -LiteralPath $parent -PathType Container)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageDirectoryUnavailable' } }
     $pathComparison = if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
-    $roots = @([System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.repositoryRoot), [System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.commonGitDirectory), [System.IO.Path]::GetFullPath($Evidence.validationSubject.worktree.path))
+    $roots = [System.Collections.Generic.List[string]]::new()
+    try {
+        $repositoryRoot = [System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.repositoryRoot)
+        $commonGitDirectory = [System.IO.Path]::GetFullPath($Evidence.validationSubject.repository.commonGitDirectory)
+        $registrations = Get-ForjaWorktreeRegistrations -RepositoryPath $repositoryRoot
+        if ($registrations.Outcome -cne 'SUCCEEDED_VERIFIED' -or
+            -not [string]::Equals($registrations.Repository.RepositoryRoot, $repositoryRoot, $pathComparison) -or
+            -not [string]::Equals($registrations.Repository.GitCommonDirectory, $commonGitDirectory, $pathComparison)) {
+            return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageBoundaryUnavailable' }
+        }
+        $roots.Add($repositoryRoot)
+        $roots.Add($commonGitDirectory)
+        $roots.Add([System.IO.Path]::GetFullPath($Evidence.validationSubject.worktree.path))
+        foreach ($record in $registrations.Records) {
+            if ($record.Bare -or $record.Prunable -or $record.UnknownFields.Count -gt 0 -or -not [System.IO.Path]::IsPathFullyQualified($record.Path)) {
+                return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageBoundaryUnavailable' }
+            }
+            $worktreePath = [System.IO.Path]::GetFullPath($record.Path)
+            $worktreeIdentity = Get-ForjaRepositoryIdentity -RepositoryPath $worktreePath
+            if ($worktreeIdentity.Outcome -cne 'SUCCEEDED_VERIFIED' -or
+                -not [string]::Equals($worktreeIdentity.RepositoryRoot, $worktreePath, $pathComparison) -or
+                -not [string]::Equals($worktreeIdentity.GitCommonDirectory, $commonGitDirectory, $pathComparison)) {
+                return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageBoundaryUnavailable' }
+            }
+            $roots.Add($worktreePath)
+        }
+    }
+    catch {
+        return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageBoundaryUnavailable' }
+    }
     foreach ($rootPath in $roots) {
         $root = $rootPath.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
         if ($resolved.Equals($rootPath,$pathComparison) -or $resolved.StartsWith($root,$pathComparison)) { return [pscustomobject]@{ Persisted = $false; Path = $resolved; Reason = 'StorageInsideValidatedRepository' } }

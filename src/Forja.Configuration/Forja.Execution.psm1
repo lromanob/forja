@@ -324,7 +324,7 @@ function Invoke-ForjaExecutionCore {
             return New-ForjaExecutionResult -Outcome $outcome -Reason "SubjectBoundaryBeforeCheck:$($boundaryBefore.Reason)" -Plan $currentPlan -CommandResults $results.ToArray() -Diagnostic $boundaryBefore.Diagnostic
         }
 
-        if ($null -ne $BoundaryObserver) {
+        if ($null -ne $BoundaryObserver -or $null -ne $CandidateSubjectGuard) {
             $postObserverPlan = Get-ForjaPlanObservation -ConfigurationPath $ConfigurationPath -RepositoryRoot $RepositoryRoot -Category $Category -ExpectedPlan $currentPlan
             if ($postObserverPlan.Status -cne 'Current') {
                 $outcome = if ($results.Count -eq 0) { 'BLOCKED' } else { 'PARTIAL' }

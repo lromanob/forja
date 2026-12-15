@@ -623,4 +623,26 @@ Describe 'CFG-CR-007 authorization validity during multi-command plans' {
         $marker | Should -Not -Exist
         Reset-CorrectionClock
     }
+
+    It 'rechecks authorization after the implementation candidate guard before process start' -Tag 'CR-FINAL-002' {
+        $marker = Join-Path $TestDrive 'candidate-guard-expired.txt'
+        $commands = @((New-CorrectionCommand -Id 'candidate-expired' -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-File',$script:WriterFixture,$marker,'expired')))
+        Write-CorrectionConfiguration (New-CorrectionConfiguration -Code $commands) $script:ConfigPath
+        $clockStart = [datetimeoffset]'2030-01-01T00:00:00Z'
+        $subject = New-CorrectionSubject $script:ConfigPath $TestDrive ($clockStart.AddMinutes(-1)) ($clockStart.AddSeconds(10))
+        Set-CorrectionClock @($clockStart,$clockStart,$clockStart,$clockStart.AddSeconds(11))
+        try {
+            $executionModule = Get-Module Forja.Execution
+            $guard = { param($event) [pscustomobject]@{ Status = 'Current'; Reason = 'Observed' } }
+            $result = & $executionModule {
+                param($path,$root,$grant,$candidateGuard)
+                Invoke-ForjaCandidateValidationPlan -ConfigurationPath $path -RepositoryRoot $root -Category Code -Authorization $grant -CandidateSubjectGuard $candidateGuard
+            } $script:ConfigPath $TestDrive $subject.Grant $guard
+            $result.Outcome | Should -Be 'BLOCKED'
+            $result.Reason | Should -Be 'AuthorizationNoLongerApplicable:ExpiredAuthorization'
+            $result.CommandResults.Count | Should -Be 0
+            $marker | Should -Not -Exist
+        }
+        finally { Reset-CorrectionClock }
+    }
 }
