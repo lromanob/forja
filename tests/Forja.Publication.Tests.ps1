@@ -1,9 +1,31 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\src\Forja.Publication\Forja.Publication.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot '..\src\Forja.GitIdentity\Forja.GitIdentity.psm1') -Force
+    function Get-DevelopmentPublicationMode {
+        param($Request,$Observation)
+        InModuleScope Forja.Publication -Parameters @{ request = $Request; observation = $Observation } {
+            param($request,$observation)
+            Get-ForjaPublicationModeCore -Request $request -Observation $observation
+        }
+    }
+    # Development callbacks are reachable only through the private core.
+    function Invoke-DevelopmentPublication {
+        param($Request,$Evidence,$CurrentValidationSubject,$CurrentEnvironment,$Authorization,$Adapter)
+        InModuleScope Forja.Publication -Parameters @{ request = $Request; evidence = $Evidence; subject = $CurrentValidationSubject; environment = $CurrentEnvironment; authorization = $Authorization; adapter = $Adapter } {
+            param($request,$evidence,$subject,$environment,$authorization,$adapter)
+            Invoke-ForjaPublicationCore -Request $request -Evidence $evidence -CurrentValidationSubject $subject -CurrentEnvironment $environment -Authorization $authorization -Adapter $adapter
+        }
+    }
+    function Resolve-DevelopmentPublicationAttempt {
+        param($Request,$PriorHistory,$Adapter)
+        InModuleScope Forja.Publication -Parameters @{ request = $Request; history = $PriorHistory; adapter = $Adapter } {
+            param($request,$history,$adapter)
+            Resolve-ForjaPublicationAttemptCore -Request $request -PriorHistory $history -Adapter $adapter
+        }
+    }
     function New-Request {
         @{
-            RepositoryRoot = 'C:\fixture\repo'; GitCommonDirectory = 'C:\fixture\repo\.git'; WorktreePath = 'C:\fixture\task'
+            RepositoryRoot = 'C:\fixture\repo'; GitCommonDirectory = 'C:\fixture\repo\.git'; WorktreePath = 'C:\fixture\task'; AttemptDirectory = 'C:\fixture\attempts'; RemoteName = 'origin'; Owner = 'owner'
             ProviderId = '123'; ProviderNameWithOwner = 'owner/repo'; ProviderIsFork = $false; BranchRef = 'refs/heads/task'; BaseRef = 'refs/heads/main'
             CandidateCommit = ('b' * 40); CandidateTree = ('c' * 40); BaseCommit = ('a' * 40)
             TaskId = 'FORJA-006'; ScopeRevision = '1'; DisclosureScope = 'Public draft review'
@@ -33,7 +55,7 @@ BeforeAll {
 Describe 'FORJA-006 publication mode selection' {
     It 'selects initial creation only after authoritative branch and PR absence' {
         $request = New-Request; $observation = New-Observation $request
-        $result = Get-ForjaPublicationMode -Request $request -Observation $observation
+        $result = Get-DevelopmentPublicationMode -Request $request -Observation $observation
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $result.Mode | Should -Be 'Initial'
         $result.Plan.Effects | Should -Be @('CreateRef','CreatePr')
@@ -41,7 +63,7 @@ Describe 'FORJA-006 publication mode selection' {
     It 'selects PR-only continuation without ref update' {
         $request = New-Request; $observation = New-Observation $request
         $observation.BranchCommit = $request.CandidateCommit
-        $result = Get-ForjaPublicationMode -Request $request -Observation $observation
+        $result = Get-DevelopmentPublicationMode -Request $request -Observation $observation
         $result.Mode | Should -Be 'PrOnly'
         $result.Plan.Effects | Should -Be @('CreatePr')
     }
@@ -49,7 +71,7 @@ Describe 'FORJA-006 publication mode selection' {
         $request = New-Request; $observation = New-Observation $request
         $observation.BranchCommit = $request.CandidateCommit
         $observation.PullRequests = @(New-Pr $request)
-        $result = Get-ForjaPublicationMode -Request $request -Observation $observation
+        $result = Get-DevelopmentPublicationMode -Request $request -Observation $observation
         $result.Mode | Should -Be 'AlreadyPublished'
         $result.Plan.Effects.Count | Should -Be 0
     }
@@ -58,48 +80,48 @@ Describe 'FORJA-006 publication mode selection' {
         $observation = New-Observation $request
         $observation.BranchCommit = $request.PreviousCommit
         $observation.PullRequests = @(New-Pr $request $request.PreviousCommit)
-        $result = Get-ForjaPublicationMode -Request $request -Observation $observation
+        $result = Get-DevelopmentPublicationMode -Request $request -Observation $observation
         $result.Mode | Should -Be 'Update'
     }
     It 'refuses a confirmed provider repository mismatch' {
         $request = New-Request; $observation = New-Observation $request
         $observation.ProviderId = '999'
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
     }
     It 'refuses multiple matching PRs and wrong head repository' {
         $request = New-Request; $observation = New-Observation $request
         $observation.BranchCommit = $request.CandidateCommit
         $observation.PullRequests = @((New-Pr $request), (New-Pr $request))
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Reason | Should -Be 'AmbiguousPullRequests'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Reason | Should -Be 'AmbiguousPullRequests'
         $observation.PullRequests = @(New-Pr $request)
         $observation.PullRequests[0].HeadRepositoryId = '999'
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
     }
     It 'blocks incomplete, stale and pending observations' {
         $request = New-Request; $observation = New-Observation $request
         $observation.PrQueryComplete = $false
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
         $observation.PrQueryComplete = $true; $observation.ObservedAtUtc = [datetimeoffset]::UtcNow.AddMinutes(-3).ToString('o')
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
         $observation.ObservedAtUtc = [datetimeoffset]::UtcNow.ToString('o'); $observation.PendingRequestState = 'Unknown'
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'BLOCKED'
     }
     It 'refuses unexpected remote head and wrong PR base or state' {
         $request = New-Request; $observation = New-Observation $request
         $observation.BranchCommit = 'e' * 40
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
         $observation.BranchCommit = $request.CandidateCommit
         $observation.PullRequests = @(New-Pr $request)
         $observation.PullRequests[0].BaseRef = 'refs/heads/other'
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
         $observation.PullRequests[0].BaseRef = $request.BaseRef; $observation.PullRequests[0].State = 'CLOSED'
-        (Get-ForjaPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
+        (Get-DevelopmentPublicationMode -Request $request -Observation $observation).Outcome | Should -Be 'REFUSED'
     }
 }
 
 Describe 'FORJA-006 publication authorization' {
     It 'requires an exact human grant and separate effects' {
-        $request = New-Request; $plan = (Get-ForjaPublicationMode -Request $request -Observation (New-Observation $request)).Plan
+        $request = New-Request; $plan = (Get-DevelopmentPublicationMode -Request $request -Observation (New-Observation $request)).Plan
         $grant = @{ Authority = 'owner'; Verified = $true; GrantedAtUtc = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o'); ExpiresAtUtc = [datetimeoffset]::UtcNow.AddMinutes(10).ToString('o'); TargetDigest = $plan.TargetDigest; Mode = $plan.Mode; Effects = @($plan.Effects); Revoked = $false }
         (Test-ForjaPublicationAuthorization -Authorization $grant -Plan $plan).Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $grant.Effects = @('CreatePr')
@@ -122,7 +144,7 @@ Describe 'FORJA-006 mocked publication execution' {
         $script:environment = @{}
         $script:writes = [System.Collections.Generic.List[string]]::new()
         $script:observeCount = 0
-        $plan = (Get-ForjaPublicationMode -Request $script:request -Observation $script:state).Plan
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
         $script:grant = @{ Authority = 'owner'; Verified = $true; GrantedAtUtc = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o'); ExpiresAtUtc = [datetimeoffset]::UtcNow.AddMinutes(10).ToString('o'); TargetDigest = $plan.TargetDigest; Mode = $plan.Mode; Effects = @($plan.Effects); Revoked = $false }
     }
     It 'creates a ref and draft PR, then independently verifies both' {
@@ -131,7 +153,7 @@ Describe 'FORJA-006 mocked publication execution' {
             CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } }
             CreatePr = { param($r,$p) $script:writes.Add('CreatePr'); $script:state.PullRequests = @(New-Pr $r); [pscustomobject]@{ Status = 'Succeeded' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $script:writes.ToArray() | Should -Be @('CreateRef','CreatePr')
         $result.History.Stage | Should -Contain 'AfterPr'
@@ -142,8 +164,18 @@ Describe 'FORJA-006 mocked publication execution' {
             CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); [pscustomobject]@{ Status = 'Succeeded' } }
             CreatePr = { param($r,$p) $script:writes.Add('CreatePr'); [pscustomobject]@{ Status = 'Succeeded' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'REFUSED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'performs no writes when authorization expires during the final provider observation' {
+        $adapter = @{
+            Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:grant.ExpiresAtUtc = [datetimeoffset]::UtcNow.AddSeconds(-1).ToString('o') }; $script:state }
+            CreateRef = { $script:writes.Add('CreateRef') }
+            CreatePr = { $script:writes.Add('CreatePr') }
+        }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
         $script:writes.Count | Should -Be 0
     }
     It 'preserves a partial result when PR creation fails after ref creation' {
@@ -152,7 +184,7 @@ Describe 'FORJA-006 mocked publication execution' {
             CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } }
             CreatePr = { param($r,$p) $script:writes.Add('CreatePr'); [pscustomobject]@{ Status = 'FailedWithoutEffect' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'PARTIAL'
         $script:writes.ToArray() | Should -Be @('CreateRef','CreatePr')
     }
@@ -162,48 +194,48 @@ Describe 'FORJA-006 mocked publication execution' {
             CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } }
             CreatePr = { param($r,$p) $script:writes.Add('CreatePr'); [pscustomobject]@{ Status = 'Unknown' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'UNKNOWN'
         $script:writes.Count | Should -Be 2
     }
     It 'blocks missing authorization before provider writes' {
         $adapter = @{ Observe = { param($r) $script:state }; CreateRef = { $script:writes.Add('CreateRef') }; CreatePr = { $script:writes.Add('CreatePr') } }
         $script:grant.ExpiresAtUtc = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o')
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'BLOCKED'
         $script:writes.Count | Should -Be 0
     }
-    It 'blocks candidate updates because conditional non-force updates are unavailable' {
+    It 'updates the exact candidate and verifies the PR head without another PR write' {
         $script:request.PreviousCommit = 'd' * 40
         $script:state.BranchCommit = $script:request.PreviousCommit
         $script:state.PullRequests = @(New-Pr $script:request $script:request.PreviousCommit)
-        $plan = (Get-ForjaPublicationMode -Request $script:request -Observation $script:state).Plan
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
         $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
-        $adapter = @{ Observe = { param($r) $script:state }; UpdateRef = { $script:writes.Add('UpdateRef') }; UpdatePr = { $script:writes.Add('UpdatePr') } }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
-        $result.Outcome | Should -Be 'BLOCKED'
-        $script:writes.Count | Should -Be 0
+        $adapter = @{ Observe = { param($r) $script:state }; UpdateRef = { param($r,$p) $script:writes.Add('UpdateRef'); $script:state.BranchCommit = $r.CandidateCommit; $script:state.PullRequests[0].HeadCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        $script:writes.ToArray() | Should -Be @('UpdateRef')
     }
     It 'does not repeat the ref for a PR-only continuation' {
         $script:state.BranchCommit = $script:request.CandidateCommit
-        $plan = (Get-ForjaPublicationMode -Request $script:request -Observation $script:state).Plan
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
         $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
         $adapter = @{
             Observe = { param($r) $script:state }
             CreateRef = { $script:writes.Add('CreateRef') }
             CreatePr = { param($r,$p) $script:writes.Add('CreatePr'); $script:state.PullRequests = @(New-Pr $r); [pscustomobject]@{ Status = 'Succeeded' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $script:writes.ToArray() | Should -Be @('CreatePr')
     }
     It 'verifies an existing exact PR without writes' {
         $script:state.BranchCommit = $script:request.CandidateCommit
         $script:state.PullRequests = @(New-Pr $script:request)
-        $plan = (Get-ForjaPublicationMode -Request $script:request -Observation $script:state).Plan
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
         $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
         $adapter = @{ Observe = { param($r) $script:state } }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $script:writes.Count | Should -Be 0
     }
@@ -213,13 +245,13 @@ Describe 'FORJA-006 mocked publication execution' {
             CreateRef = { param($r,$p) $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } }
             CreatePr = { param($r,$p) $script:state.PullRequests = @(New-Pr $r); $script:state.PullRequests[0].HeadCommit = 'e' * 40; [pscustomobject]@{ Status = 'Succeeded' } }
         }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'UNKNOWN'
     }
     It 'blocks invalid validation evidence before any provider observation or write' {
         Mock -ModuleName Forja.Publication Test-ForjaEvidenceApplicability { [pscustomobject]@{ Applicable = $false } }
         $adapter = @{ Observe = { throw 'must not observe' }; CreateRef = { $script:writes.Add('CreateRef') }; CreatePr = { $script:writes.Add('CreatePr') } }
-        $result = Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
         $result.Outcome | Should -Be 'BLOCKED'
         $script:writes.Count | Should -Be 0
     }
@@ -230,13 +262,13 @@ Describe 'FORJA-006 read-only reconciliation' {
         $request = New-Request; $state = New-Observation $request
         $adapter = @{ Observe = { param($r) $state }.GetNewClosure() }
         $history = @([pscustomobject]@{ Stage = 'OriginalAttempt'; Outcome = 'UNKNOWN' })
-        (Resolve-ForjaPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'FAILED'
+        (Resolve-DevelopmentPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'FAILED'
         $state.BranchCommit = $request.CandidateCommit
-        (Resolve-ForjaPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'PARTIAL'
+        (Resolve-DevelopmentPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'PARTIAL'
         $state.PullRequests = @(New-Pr $request)
-        (Resolve-ForjaPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        (Resolve-DevelopmentPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $state.PendingRequestState = 'Unknown'
-        (Resolve-ForjaPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'UNKNOWN'
+        (Resolve-DevelopmentPublicationAttempt -Request $request -PriorHistory $history -Adapter $adapter).Outcome | Should -Be 'UNKNOWN'
     }
 }
 

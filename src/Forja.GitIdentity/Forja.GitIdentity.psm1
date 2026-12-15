@@ -1459,6 +1459,58 @@ function Get-ForjaWorktreeIdentity {
     }
 }
 
+function Invoke-ForjaConditionalPublicationRef {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string]$RemoteName,
+        [Parameter(Mandatory)][string]$ProviderNameWithOwner,
+        [Parameter(Mandatory)][string]$FullReference,
+        [Parameter(Mandatory)][string]$CandidateCommit,
+        [AllowEmptyString()][string]$ExpectedPreviousCommit = ''
+    )
+
+    $failure = { param($reason, $outcome = 'BLOCKED') [pscustomobject]@{ Outcome = $outcome; Reason = $reason; Status = 'NotStarted'; Invocation = $null } }
+    if ($CandidateCommit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        ($ExpectedPreviousCommit.Length -gt 0 -and $ExpectedPreviousCommit -cnotmatch '\A[0-9a-f]{40}\z')) {
+        return & $failure 'MalformedCommit' 'REFUSED'
+    }
+    $ref = Test-ForjaGitReferenceName -RepositoryPath $RepositoryPath -Name $FullReference -Kind FullRef -Namespace Heads
+    if (-not $ref.IsValid) { return & $failure 'InvalidPublicationReference' $ref.Outcome }
+    $remote = Get-ForjaGitRemoteIdentity -RepositoryPath $RepositoryPath -RemoteName $RemoteName
+    if ($remote.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'EffectiveRemoteIdentityUnavailable' $remote.Outcome }
+    if ($remote.NameWithOwner -cne $ProviderNameWithOwner -or $remote.Host -cne 'github.com') {
+        return & $failure 'EffectiveRemoteIdentityMismatch' 'REFUSED'
+    }
+    $candidate = Get-ForjaGitCommitObservation -RepositoryPath $remote.Repository.RepositoryRoot -Commit $CandidateCommit
+    if ($candidate.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'CandidateCommitUnavailable' $candidate.Outcome }
+    $shallow = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('rev-parse', '--is-shallow-repository')
+    if ($shallow.Status -ne 'Succeeded' -or (Get-ForjaSingleOutputLine $shallow) -cne 'false' -or
+        (Test-Path -LiteralPath (Join-Path $remote.Repository.GitCommonDirectory 'info/grafts'))) {
+        return & $failure 'AncestryIncompleteOrUnavailable'
+    }
+    if ($ExpectedPreviousCommit.Length -gt 0) {
+        if ($ExpectedPreviousCommit -ceq $CandidateCommit) { return & $failure 'UpdateIsNotStrict' 'REFUSED' }
+        $previous = Get-ForjaGitCommitObservation -RepositoryPath $remote.Repository.RepositoryRoot -Commit $ExpectedPreviousCommit
+        if ($previous.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'PreviousCommitUnavailable' $previous.Outcome }
+        $ancestry = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('merge-base', '--is-ancestor', $ExpectedPreviousCommit, $CandidateCommit)
+        if ($ancestry.Status -eq 'ExitedNonZero' -and $ancestry.ExitCode -eq 1) { return & $failure 'CandidateNotStrictlyForward' 'REFUSED' }
+        if ($ancestry.Status -ne 'Succeeded') { return & $failure 'AncestryUnavailable' }
+    }
+    $mirror = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('config', '--bool', '--get', "remote.$RemoteName.mirror")
+    if ($mirror.Status -eq 'Succeeded' -and (Get-ForjaSingleOutputLine $mirror) -cne 'false') { return & $failure 'MirrorPushConfiguration' 'REFUSED' }
+    if ($mirror.Status -ne 'Succeeded' -and -not ($mirror.Status -eq 'ExitedNonZero' -and $mirror.ExitCode -eq 1)) { return & $failure 'PushConfigurationUnavailable' }
+    $lease = "--force-with-lease=${FullReference}:$ExpectedPreviousCommit"
+    $push = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @(
+        '-c', 'push.default=nothing', 'push', '--porcelain', '--no-follow-tags', '--no-verify',
+        $lease, '--', $RemoteName, "${CandidateCommit}:${FullReference}"
+    )
+    if ($push.Status -ne 'Succeeded') {
+        return [pscustomobject]@{ Outcome = 'UNKNOWN'; Reason = 'ConditionalPushNotVerified'; Status = 'Unknown'; Invocation = $push }
+    }
+    [pscustomobject]@{ Outcome = 'UNKNOWN'; Reason = 'ConditionalPushAcceptedAwaitingPostcondition'; Status = 'Succeeded'; Invocation = $push }
+}
+
 Export-ModuleMember -Function @(
     'Resolve-ForjaPathObservation',
     'Test-ForjaPathContainment',
