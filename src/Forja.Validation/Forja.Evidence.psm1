@@ -13,8 +13,7 @@ function New-ForjaEvidenceError {
 function Test-ForjaEvidenceGuid {
     param($Value)
 
-    $parsed = [guid]::Empty
-    return ($Value -is [string] -and [guid]::TryParse($Value, [ref]$parsed))
+    return ($Value -is [string] -and $Value -cmatch '\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z')
 }
 
 function Test-ForjaEvidenceSha256 {

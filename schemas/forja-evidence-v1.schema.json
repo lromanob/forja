@@ -64,7 +64,7 @@
     }
   ],
   "$defs": {
-    "guid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+    "guid": { "type": "string", "minLength": 36, "maxLength": 36, "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "timestamp": { "type": "string", "format": "date-time" },
     "validationSubject": {
@@ -101,7 +101,7 @@
         "requiredChecks": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/requiredCheck" } },
         "authorizationReference": {
           "type": "object", "additionalProperties": false, "required": ["authorizationId", "action", "planDigest"],
-          "properties": { "authorizationId": { "type": ["string", "null"] }, "action": { "const": "ExecuteValidationPlan" }, "planDigest": { "type": ["string", "null"] } }
+          "properties": { "authorizationId": { "anyOf": [{ "$ref": "#/$defs/guid" }, { "type": "null" }] }, "action": { "const": "ExecuteValidationPlan" }, "planDigest": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] } }
         }
       }
     },

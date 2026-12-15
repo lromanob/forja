@@ -144,6 +144,89 @@ BeforeAll {
 }
 
 Describe 'FORJA candidate-bound validation and evidence' {
+    It 'refuses a brace-wrapped authorization reference before native process start' -Tag 'GUID-REGRESSION' {
+        $marker = Join-Path $TestDrive 'guid-process-marker.txt'
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'mark-start' -Arguments @('-NoProfile','-File',(Join-Path $script:RepositoryRoot 'tests/fixtures/write-marker-and-exit.ps1'),$marker,'0')))
+        $fixture.Subject.AuthorizationReference.AuthorizationId = ([guid]$fixture.Authorization.AuthorizationId).ToString('B')
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'REFUSED'
+        $result.Reason | Should -Be 'MalformedExpectedSubject'
+        $result.Evidence | Should -BeNullOrEmpty
+        $marker | Should -Not -Exist
+    }
+
+    It 'executes with a hyphenated reference and emits runtime and schema valid evidence' -Tag 'GUID-REGRESSION' {
+        $marker = Join-Path $TestDrive 'valid-guid-process-marker.txt'
+        $fixture = New-ValidationFixture -Commands @((New-TestCommand -Id 'mark-start' -Arguments @('-NoProfile','-File',(Join-Path $script:RepositoryRoot 'tests/fixtures/write-marker-and-exit.ps1'),$marker,'0')))
+        $result = Invoke-ForjaValidation -ConfigurationPath $fixture.ConfigPath -RepositoryRoot $fixture.Root -Category Code -ExpectedSubject $fixture.Subject -Authorization $fixture.Authorization
+        $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
+        $marker | Should -Exist
+        (Test-ForjaEvidence -Evidence $result.Evidence).IsValid | Should -BeTrue
+        $schemaPath = Join-Path $script:RepositoryRoot 'schemas/forja-evidence-v1.schema.json'
+        (Test-Json -Json (ConvertTo-ForjaEvidenceJson -Evidence $result.Evidence) -SchemaFile $schemaPath) | Should -BeTrue
+    }
+
+    It 'rejects digest-consistent invalid <Form> for <Field> in runtime and schema' -Tag 'GUID-REGRESSION' -ForEach @(
+        foreach ($field in @('evidenceId','runId','authorizationId')) {
+            foreach ($form in @('braces','parentheses','nonhyphenated','surrounding whitespace','trailing newline','nonhexadecimal')) {
+                @{ Field = $field; Form = $form }
+            }
+        }
+    ) {
+        $evidence = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence (New-TestValidEvidence))
+        $identifier = if ($Field -eq 'authorizationId') { $evidence.validationSubject.authorizationReference.authorizationId } else { $evidence[$Field] }
+        $malformed = switch ($Form) {
+            'braces' { '{' + $identifier + '}' }
+            'parentheses' { '(' + $identifier + ')' }
+            'nonhyphenated' { $identifier.Replace('-', '') }
+            'surrounding whitespace' { ' ' + $identifier + ' ' }
+            'trailing newline' { $identifier + "`n" }
+            'nonhexadecimal' { 'g' + $identifier.Substring(1) }
+        }
+        if ($Field -eq 'authorizationId') { $evidence.validationSubject.authorizationReference.authorizationId = $malformed }
+        else { $evidence[$Field] = $malformed }
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeFalse
+        $schemaPath = Join-Path $script:RepositoryRoot 'schemas/forja-evidence-v1.schema.json'
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath -ErrorAction SilentlyContinue) | Should -BeFalse
+    }
+
+    It 'accepts digest-consistent <Case> hyphenated identifiers in runtime and schema' -Tag 'GUID-REGRESSION' -ForEach @(
+        @{ Case = 'uppercase' }, @{ Case = 'lowercase' }
+    ) {
+        $evidence = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence (New-TestValidEvidence))
+        foreach ($field in @('evidenceId','runId')) {
+            $evidence[$field] = if ($Case -eq 'uppercase') { $evidence[$field].ToUpperInvariant() } else { $evidence[$field].ToLowerInvariant() }
+        }
+        $auth = $evidence.validationSubject.authorizationReference
+        $auth.authorizationId = if ($Case -eq 'uppercase') { $auth.authorizationId.ToUpperInvariant() } else { $auth.authorizationId.ToLowerInvariant() }
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeTrue
+        $schemaPath = Join-Path $script:RepositoryRoot 'schemas/forja-evidence-v1.schema.json'
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath) | Should -BeTrue
+    }
+
+    It 'preserves null authorization reference in non-PASS evidence and rejects malformed nonnull values' -Tag 'GUID-REGRESSION' {
+        $evidence = ConvertFrom-ForjaEvidenceJson -Json (ConvertTo-ForjaEvidenceJson -Evidence (New-TestValidEvidence))
+        $evidence.aggregate.verification = 'BLOCKED'
+        $evidence.aggregate.operationOutcome = 'BLOCKED'
+        $evidence.aggregate.applicable = $false
+        $evidence.validationSubject.authorizationReference.authorizationId = $null
+        $evidence.validationSubject.authorizationReference.planDigest = $null
+        Update-TestEvidenceDigests -Evidence $evidence
+        $schemaPath = Join-Path $script:RepositoryRoot 'schemas/forja-evidence-v1.schema.json'
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeTrue
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath) | Should -BeTrue
+        $evidence.validationSubject.authorizationReference.authorizationId = '{12345678-1234-1234-1234-123456789abc}'
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeFalse
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath -ErrorAction SilentlyContinue) | Should -BeFalse
+        $evidence.validationSubject.authorizationReference.authorizationId = $null
+        $evidence.validationSubject.authorizationReference.planDigest = 'invalid'
+        Update-TestEvidenceDigests -Evidence $evidence
+        (Test-ForjaEvidence -Evidence $evidence).IsValid | Should -BeFalse
+        (Test-Json -Json (ConvertTo-ForjaCanonicalJson -InputObject $evidence) -SchemaFile $schemaPath -ErrorAction SilentlyContinue) | Should -BeFalse
+    }
     It 'validates an explicit subject and completes an authorized nonempty run' {
         $fixture = New-ValidationFixture
         $evidencePath = Join-Path $TestDrive 'evidence-success.json'

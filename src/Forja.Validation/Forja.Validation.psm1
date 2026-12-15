@@ -42,6 +42,12 @@ function Test-ForjaValidationSha256 {
     return ($Value -is [string] -and $Value -cmatch '\A[0-9a-f]{64}\z')
 }
 
+function Test-ForjaValidationGuid {
+    param($Value)
+
+    return ($Value -is [string] -and $Value -cmatch '\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z')
+}
+
 function Test-ForjaValidationSubject {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Subject)
@@ -84,7 +90,7 @@ function Test-ForjaValidationSubject {
     if ($auth -isnot [System.Collections.IDictionary] -and $auth -isnot [pscustomobject]) { $errors.Add('AuthorizationReference must be an object.') }
     elseif ($(Test-ForjaValidationHasProperty $auth 'AuthorizationId') -or $(Test-ForjaValidationHasProperty $auth 'authorizationId')) {
         $authId = if (Test-ForjaValidationHasProperty $auth 'AuthorizationId') { Get-ForjaValidationProperty $auth 'AuthorizationId' } else { Get-ForjaValidationProperty $auth 'authorizationId' }
-        if ($null -ne $authId) { $guid = [guid]::Empty; if ($authId -isnot [string] -or -not [guid]::TryParse($authId, [ref]$guid)) { $errors.Add('AuthorizationReference.AuthorizationId must be a GUID or null.') } }
+        if ($null -ne $authId -and -not (Test-ForjaValidationGuid $authId)) { $errors.Add('AuthorizationReference.AuthorizationId must be a hyphenated GUID or null.') }
     }
     $reason = if ($errors.Count -eq 0) { 'ExpectedSubjectValid' } else { 'MalformedExpectedSubject' }
     return New-ForjaValidationSubjectResult ($errors.Count -eq 0) $reason $errors.ToArray()
