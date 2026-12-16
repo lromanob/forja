@@ -163,6 +163,29 @@ Describe 'FORJA-006 public mutation and persistent attempt boundary' {
         (Forja.Publication\Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment @{} -Authorization $script:grant -AttemptDirectory $script:store).Reason | Should -Be 'AuthorizationAlreadyUsed'
         $script:writes.Count | Should -Be 2
     }
+    It 'records failed temporary cleanup after a successful ref push without creating a PR' {
+        $script:residual = Join-Path $TestDrive 'sensitive-residual-context'
+        Mock -ModuleName Forja.Publication New-ForjaProductionPublicationAdapter {
+            @{
+                Observe = { param($r) $script:state }
+                CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{
+                    Status = 'Succeeded'; Outcome = 'PARTIAL'; CleanupStatus = 'Failed'; ResidualContext = $script:residual
+                    Invocation = [pscustomobject]@{ Status = 'Succeeded'; CleanupDiagnostic = 'injected deletion failure' }
+                } }
+                CreatePr = { $script:writes.Add('CreatePr') }
+            }
+        }
+        $result = Forja.Publication\Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment @{} -Authorization $script:grant -AttemptDirectory $script:store
+        $result.Outcome | Should -Be 'PARTIAL'
+        $script:state.BranchCommit | Should -Be $script:request.CandidateCommit
+        $script:writes.ToArray() | Should -Be @('CreateRef')
+        $events = @(Get-ChildItem -LiteralPath $script:store -Filter '*.json' | Sort-Object Name | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
+        $events.stage | Should -Be @('Prepared','BeforeCreateRef','AfterCreateRef','Completed')
+        $events[2].pushStatus | Should -Be 'Succeeded'
+        $events[2].cleanupStatus | Should -Be 'Failed'
+        $events[2].residualContext | Should -Be $script:residual
+        $events[-1].outcome | Should -Be 'PARTIAL'
+    }
     It 'blocks a hidden unresolved attempt after process restart' -Skip:(-not $IsWindows) {
         Save-BoundaryAttempt -Request $script:request -Store $script:store -AuthorizationId ([guid]::NewGuid().ToString('D'))
         Get-ChildItem -LiteralPath $script:store -Filter '*.json' -File | ForEach-Object { $_.Attributes = $_.Attributes -bor [System.IO.FileAttributes]::Hidden }

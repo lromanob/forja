@@ -5,6 +5,11 @@ BeforeAll {
     $safeRoot = [System.IO.Path]::GetFullPath($TestDrive).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
     if (-not ($script:fixtureRoot + [System.IO.Path]::DirectorySeparatorChar).StartsWith($safeRoot,[System.StringComparison]::OrdinalIgnoreCase)) { throw 'Fixture escaped TestDrive' }
     New-Item -ItemType Directory -Path $script:fixtureRoot | Out-Null
+    $script:originalTemp = $env:TEMP
+    $script:originalTmp = $env:TMP
+    $env:TEMP = $script:fixtureRoot
+    $env:TMP = $script:fixtureRoot
+    if (-not ([System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar).StartsWith($script:fixtureRoot.TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar,[System.StringComparison]::OrdinalIgnoreCase)) { throw 'Temporary push context escaped disposable fixture' }
     $script:bare = Join-Path $script:fixtureRoot 'remote.git'
     $script:uncheckedBare = Join-Path $script:fixtureRoot 'unchecked.git'
     $script:work = Join-Path $script:fixtureRoot 'work'
@@ -47,6 +52,57 @@ BeforeAll {
 Describe 'FORJA-006 exact-head native conditional push in a disposable bare remote' {
     BeforeEach {
         Mock -ModuleName Forja.GitIdentity Get-ForjaGitRemoteIdentity { $script:remoteIdentity }
+    }
+    It 'reports native push and successful temporary cleanup independently' {
+        $ref = 'refs/heads/cleanup-success'
+        $result = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:first -ExpectedPreviousCommit ''
+        $result.Status | Should -Be 'Succeeded'
+        $result.Invocation.CleanupStatus | Should -Be 'Succeeded'
+        $result.Invocation.ResidualContext | Should -BeNullOrEmpty
+        (& git --git-dir=$script:bare for-each-ref --format='%(objectname)' $ref).Trim() | Should -Be $script:first
+    }
+    It 'preserves a successful remote push when temporary context deletion fails' {
+        $ref = 'refs/heads/cleanup-failed-successful-push'
+        $script:failedContext = $null
+        Mock -ModuleName Forja.GitIdentity Remove-Item {
+            $script:failedContext = $LiteralPath
+            throw 'injected deletion failure'
+        } -ParameterFilter { $LiteralPath -like '*forja-publication-push-*' }
+        $result = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:first -ExpectedPreviousCommit ''
+        try {
+            $result.Status | Should -Be 'Succeeded'
+            $result.Outcome | Should -Be 'PARTIAL'
+            $result.CleanupStatus | Should -Be 'Failed'
+            $result.ResidualContext | Should -Be $script:failedContext
+            $result.Invocation.CleanupDiagnostic | Should -Be 'injected deletion failure'
+            (& git --git-dir=$script:bare for-each-ref --format='%(objectname)' $ref).Trim() | Should -Be $script:first
+            Should -Invoke -ModuleName Forja.GitIdentity Remove-Item -Exactly -Times 1
+        }
+        finally {
+            $safe = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
+            if (-not $script:failedContext.StartsWith($safe) -or (Split-Path -Leaf $script:failedContext) -cnotmatch '^forja-publication-push-[0-9a-f]{32}$') { throw 'Residual context identity unsafe' }
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $script:failedContext -Recurse -ErrorAction Stop
+        }
+    }
+    It 'preserves uncertainty and residual context when native push fails and deletion fails' {
+        $ref = 'refs/heads/cleanup-failed-uncertain-push'
+        $script:failedContext = $null
+        Mock -ModuleName Forja.GitIdentity Invoke-ForjaNativeProcess { [pscustomobject]@{ Status = 'ExitedNonZero'; ProcessStarted = $true; ExitCode = 1 } } -ParameterFilter { $Arguments -contains 'push' }
+        Mock -ModuleName Forja.GitIdentity Remove-Item { $script:failedContext = $LiteralPath; throw 'injected deletion failure' } -ParameterFilter { $LiteralPath -like '*forja-publication-push-*' }
+        $result = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:first -ExpectedPreviousCommit ''
+        try {
+            $result.Invocation.Status | Should -Be 'ExitedNonZero'
+            $result.Outcome | Should -Be 'UNKNOWN'
+            $result.CleanupStatus | Should -Be 'Failed'
+            $result.ResidualContext | Should -Be $script:failedContext
+            (& git --git-dir=$script:bare for-each-ref --format='%(objectname)' $ref) | Should -BeNullOrEmpty
+            Should -Invoke -ModuleName Forja.GitIdentity Invoke-ForjaNativeProcess -Exactly -Times 1 -ParameterFilter { $Arguments -contains 'push' }
+        }
+        finally {
+            $safe = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
+            if (-not $script:failedContext.StartsWith($safe) -or (Split-Path -Leaf $script:failedContext) -cnotmatch '^forja-publication-push-[0-9a-f]{32}$') { throw 'Residual context identity unsafe' }
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $script:failedContext -Recurse -ErrorAction Stop
+        }
     }
     It 'creates one ref with an empty lease and refuses concurrent creation' {
         $ref = 'refs/heads/create-test'
@@ -180,6 +236,8 @@ Describe 'FORJA-006 exact-head native conditional push in a disposable bare remo
 }
 
 AfterAll {
+    $env:TEMP = $script:originalTemp
+    $env:TMP = $script:originalTmp
     $safeRoot = [System.IO.Path]::GetFullPath($TestDrive).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
     $target = [System.IO.Path]::GetFullPath($script:fixtureRoot)
     if (-not ($target + [System.IO.Path]::DirectorySeparatorChar).StartsWith($safeRoot,[System.StringComparison]::OrdinalIgnoreCase)) { throw 'Fixture cleanup target escaped TestDrive' }

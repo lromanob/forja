@@ -54,6 +54,10 @@ function Save-ForjaPublicationEvent {
         candidateCommit = $Context.Request.CandidateCommit; intendedEffects = @($Context.Plan.Effects)
         stage = $Stage; transmission = $Transmission; outcome = $Outcome
         responseStatus = Get-ForjaPublicationEventValue $Result 'Status'
+        pushStatus = Get-ForjaPublicationEventValue (Get-ForjaPublicationEventValue $Result 'Invocation') 'Status'
+        cleanupStatus = Get-ForjaPublicationEventValue $Result 'CleanupStatus'
+        residualContext = Get-ForjaPublicationEventValue $Result 'ResidualContext'
+        cleanupDiagnostic = Get-ForjaPublicationEventValue (Get-ForjaPublicationEventValue $Result 'Invocation') 'CleanupDiagnostic'
         responseId = Get-ForjaPublicationEventValue $Result 'ResponseId'
         requestId = Get-ForjaPublicationEventValue $Result 'RequestId'
         actualBranchCommit = Get-ForjaPublicationEventValue $Observation 'BranchCommit'

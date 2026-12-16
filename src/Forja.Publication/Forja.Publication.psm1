@@ -224,6 +224,7 @@ function Invoke-ForjaPublicationCore {
         try { $updateResult = & $Adapter.UpdateRef $Request $plan } catch { $updateResult = [pscustomobject]@{ Status = 'Unknown' } }
         $history.Add([pscustomobject]@{ Stage = 'UpdateRef'; Result = $updateResult })
         if ($null -ne $AttemptContext -and -not (Save-ForjaPublicationEvent -Context $AttemptContext -Stage 'AfterUpdateRef' -Transmission 'Transmitted' -Result $updateResult)) { return New-ForjaPublicationResult 'UNKNOWN' 'EffectEvidencePersistenceFailed' $plan.Mode $plan $history.ToArray() }
+        if ((Get-ForjaPublicationEventValue $updateResult 'CleanupStatus') -eq 'Failed') { return New-ForjaPublicationResult $updateResult.Outcome 'TemporaryPushContextCleanupFailed' $plan.Mode $plan $history.ToArray() }
         if ($null -eq $updateResult -or $updateResult.Status -cne 'Succeeded') { return New-ForjaPublicationResult 'UNKNOWN' 'RefUpdateUnverified' $plan.Mode $plan $history.ToArray() }
         try { $afterUpdate = & $Adapter.Observe $Request } catch { return New-ForjaPublicationResult 'UNKNOWN' 'UpdatePostconditionUnavailable' $plan.Mode $plan $history.ToArray() }
         $history.Add([pscustomobject]@{ Stage = 'AfterUpdate'; Observation = $afterUpdate })
@@ -240,6 +241,7 @@ function Invoke-ForjaPublicationCore {
         catch { $refResult = [pscustomobject]@{ Status = 'Unknown' } }
         $history.Add([pscustomobject]@{ Stage = 'CreateRef'; Result = $refResult })
         if ($null -ne $AttemptContext -and -not (Save-ForjaPublicationEvent -Context $AttemptContext -Stage 'AfterCreateRef' -Transmission 'Transmitted' -Result $refResult)) { return New-ForjaPublicationResult 'UNKNOWN' 'EffectEvidencePersistenceFailed' $plan.Mode $plan $history.ToArray() }
+        if ((Get-ForjaPublicationEventValue $refResult 'CleanupStatus') -eq 'Failed') { return New-ForjaPublicationResult $refResult.Outcome 'TemporaryPushContextCleanupFailed' $plan.Mode $plan $history.ToArray() }
         if ($null -eq $refResult -or $refResult.Status -cne 'Succeeded') {
             if ($null -ne $refResult -and $refResult.Status -ceq 'FailedWithoutEffect') {
                 $reconciled = Resolve-ForjaPublicationAttemptCore -Request $Request -PriorHistory $history.ToArray() -Adapter $Adapter
