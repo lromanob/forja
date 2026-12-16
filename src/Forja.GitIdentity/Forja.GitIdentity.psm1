@@ -16,6 +16,8 @@ $script:GitEnvironmentOverrides = @(
     'GIT_CONFIG_SYSTEM',
     'GIT_CONFIG_GLOBAL',
     'GIT_CONFIG_NOSYSTEM',
+    'GIT_CONFIG',
+    'GIT_TEMPLATE_DIR',
     'GIT_SSH',
     'GIT_SSH_COMMAND',
     'GIT_PROXY_COMMAND',
@@ -80,6 +82,7 @@ function Invoke-ForjaNativeProcess {
         [Parameter(Mandatory)][string[]]$Arguments,
         [Parameter(Mandatory)][string]$WorkingDirectory,
         [string[]]$EnvironmentToRemove = @(),
+        [hashtable]$EnvironmentToSet = @{},
         [scriptblock]$AfterStartAction
     )
 
@@ -157,6 +160,9 @@ function Invoke-ForjaNativeProcess {
             if ($name -match '\AGIT_CONFIG_(KEY|VALUE)_[0-9]+\z') {
                 [void]$startInfo.Environment.Remove($name)
             }
+        }
+        foreach ($name in $EnvironmentToSet.Keys) {
+            $startInfo.Environment[$name] = [string]$EnvironmentToSet[$name]
         }
 
         $process = [System.Diagnostics.Process]::new()
@@ -1457,6 +1463,117 @@ function Get-ForjaWorktreeIdentity {
         IsSafeFileObservation = $isSafeFileObservation
         ObservationTimeUtc    = [datetimeoffset]::UtcNow
     }
+}
+
+function Invoke-ForjaPinnedPublicationPush {
+    param(
+        [Parameter(Mandatory)][string]$GitCommonDirectory,
+        [Parameter(Mandatory)][string]$VerifiedPushUrl,
+        [Parameter(Mandatory)][string]$Lease,
+        [Parameter(Mandatory)][string]$CandidateCommit,
+        [Parameter(Mandatory)][string]$FullReference
+    )
+
+    $notStarted = [pscustomobject]@{ Status = 'NotStarted'; ProcessStarted = $false }
+    $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
+    $root = Join-Path $tempRoot ('forja-publication-push-' + [guid]::NewGuid().ToString('N'))
+    $bare = Join-Path $root 'repository.git'
+    $template = Join-Path $root 'template'
+    $globalConfig = Join-Path $root 'global.config'
+    $pushResult = $notStarted
+    $cleanupStatus = 'Succeeded'
+    $cleanupDiagnostic = $null
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $GitCommonDirectory 'objects') -PathType Container)) { throw 'GitObjectsUnavailable' }
+        [void](New-Item -ItemType Directory -Path $root,$template -ErrorAction Stop)
+        [System.IO.File]::WriteAllText($globalConfig, '')
+        $isolatedEnvironment = @{ GIT_CONFIG_GLOBAL = $globalConfig; GIT_CONFIG_NOSYSTEM = '1'; GIT_TEMPLATE_DIR = $template }
+        $init = Invoke-ForjaNativeProcess -FilePath 'git' -Arguments @('init','--bare',"--template=$template",$bare) -WorkingDirectory $root -EnvironmentToRemove $script:GitEnvironmentOverrides -EnvironmentToSet $isolatedEnvironment
+        if ($init.Status -ne 'Succeeded') { throw 'IsolatedGitInitFailed' }
+        $objects = [System.IO.Path]::GetFullPath((Join-Path $GitCommonDirectory 'objects')).Replace('\','/')
+        [System.IO.File]::WriteAllText((Join-Path $bare 'objects/info/alternates'), $objects + "`n")
+        $pushArguments = @("--git-dir=$bare", '--no-replace-objects', '-c', 'push.default=nothing')
+        if ($VerifiedPushUrl.StartsWith('https://github.com/', [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($null -eq (Resolve-ForjaNativeExecutable -Name 'gh')) { throw 'GitHubCliUnavailable' }
+            $pushArguments += @('-c', 'credential.helper=!gh auth git-credential', '-c', 'http.followRedirects=false')
+        }
+        $pushArguments += @('push', '--porcelain', '--no-follow-tags', '--no-verify', $Lease, '--', $VerifiedPushUrl, "${CandidateCommit}:${FullReference}")
+        $pushResult = Invoke-ForjaNativeProcess -FilePath 'git' -Arguments $pushArguments -WorkingDirectory $root -EnvironmentToRemove ($script:GitEnvironmentOverrides + $script:ProviderEnvironmentOverrides) -EnvironmentToSet $isolatedEnvironment
+    }
+    catch { $cleanupDiagnostic = $_.Exception.Message }
+    finally {
+        $resolvedRoot = [System.IO.Path]::GetFullPath($root)
+        if ($resolvedRoot.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+            (Split-Path -Leaf $resolvedRoot) -match '\Aforja-publication-push-[0-9a-f]{32}\z' -and
+            (Test-Path -LiteralPath $resolvedRoot)) {
+            try {
+                $attributes = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+                Get-ChildItem -LiteralPath $resolvedRoot -Recurse -Force | ForEach-Object { $_.Attributes = $_.Attributes -band (-bnot $attributes) }
+                Remove-Item -LiteralPath $resolvedRoot -Recurse -ErrorAction Stop
+                if (Test-Path -LiteralPath $resolvedRoot) { throw 'TemporaryContextStillPresent' }
+            }
+            catch { $cleanupStatus = 'Failed'; $cleanupDiagnostic = $_.Exception.Message }
+        }
+    }
+    [pscustomobject]@{
+        Status = $pushResult.Status; ProcessStarted = $pushResult.ProcessStarted
+        PushResult = $pushResult; CleanupStatus = $cleanupStatus
+        ResidualContext = if ($cleanupStatus -eq 'Failed') { $resolvedRoot } else { $null }
+        CleanupDiagnostic = $cleanupDiagnostic; Disclosure = 'LocalSensitive'
+    }
+}
+
+function Invoke-ForjaConditionalPublicationRef {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryPath,
+        [Parameter(Mandatory)][string]$RemoteName,
+        [Parameter(Mandatory)][string]$ProviderNameWithOwner,
+        [Parameter(Mandatory)][string]$FullReference,
+        [Parameter(Mandatory)][string]$CandidateCommit,
+        [AllowEmptyString()][string]$ExpectedPreviousCommit = ''
+    )
+
+    $failure = { param($reason, $outcome = 'BLOCKED') [pscustomobject]@{ Outcome = $outcome; Reason = $reason; Status = 'NotStarted'; Invocation = $null } }
+    if ($CandidateCommit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        ($ExpectedPreviousCommit.Length -gt 0 -and $ExpectedPreviousCommit -cnotmatch '\A[0-9a-f]{40}\z')) {
+        return & $failure 'MalformedCommit' 'REFUSED'
+    }
+    $ref = Test-ForjaGitReferenceName -RepositoryPath $RepositoryPath -Name $FullReference -Kind FullRef -Namespace Heads
+    if (-not $ref.IsValid) { return & $failure 'InvalidPublicationReference' $ref.Outcome }
+    $remote = Get-ForjaGitRemoteIdentity -RepositoryPath $RepositoryPath -RemoteName $RemoteName
+    if ($remote.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'EffectiveRemoteIdentityUnavailable' $remote.Outcome }
+    if ($remote.NameWithOwner -cne $ProviderNameWithOwner -or $remote.Host -cne 'github.com') {
+        return & $failure 'EffectiveRemoteIdentityMismatch' 'REFUSED'
+    }
+    $candidate = Get-ForjaGitCommitObservation -RepositoryPath $remote.Repository.RepositoryRoot -Commit $CandidateCommit
+    if ($candidate.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'CandidateCommitUnavailable' $candidate.Outcome }
+    $shallow = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('rev-parse', '--is-shallow-repository')
+    if ($shallow.Status -ne 'Succeeded' -or (Get-ForjaSingleOutputLine $shallow) -cne 'false' -or
+        (Test-Path -LiteralPath (Join-Path $remote.Repository.GitCommonDirectory 'info/grafts'))) {
+        return & $failure 'AncestryIncompleteOrUnavailable'
+    }
+    if ($ExpectedPreviousCommit.Length -gt 0) {
+        if ($ExpectedPreviousCommit -ceq $CandidateCommit) { return & $failure 'UpdateIsNotStrict' 'REFUSED' }
+        $previous = Get-ForjaGitCommitObservation -RepositoryPath $remote.Repository.RepositoryRoot -Commit $ExpectedPreviousCommit
+        if ($previous.Outcome -ne 'SUCCEEDED_VERIFIED') { return & $failure 'PreviousCommitUnavailable' $previous.Outcome }
+        $ancestry = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('merge-base', '--is-ancestor', $ExpectedPreviousCommit, $CandidateCommit)
+        if ($ancestry.Status -eq 'ExitedNonZero' -and $ancestry.ExitCode -eq 1) { return & $failure 'CandidateNotStrictlyForward' 'REFUSED' }
+        if ($ancestry.Status -ne 'Succeeded') { return & $failure 'AncestryUnavailable' }
+    }
+    $mirror = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @('config', '--bool', '--get', "remote.$RemoteName.mirror")
+    if ($mirror.Status -eq 'Succeeded' -and (Get-ForjaSingleOutputLine $mirror) -cne 'false') { return & $failure 'MirrorPushConfiguration' 'REFUSED' }
+    if ($mirror.Status -ne 'Succeeded' -and -not ($mirror.Status -eq 'ExitedNonZero' -and $mirror.ExitCode -eq 1)) { return & $failure 'PushConfigurationUnavailable' }
+    $lease = "--force-with-lease=${FullReference}:$ExpectedPreviousCommit"
+    $push = Invoke-ForjaPinnedPublicationPush -GitCommonDirectory $remote.Repository.GitCommonDirectory -VerifiedPushUrl $remote.Push.Url -Lease $lease -CandidateCommit $CandidateCommit -FullReference $FullReference
+    if (-not $push.ProcessStarted -and $push.CleanupStatus -eq 'Succeeded') { return & $failure 'IsolatedPushUnavailable' }
+    if ($push.CleanupStatus -ne 'Succeeded') {
+        return [pscustomobject]@{ Outcome = $(if ($push.Status -eq 'Succeeded') { 'PARTIAL' } else { 'UNKNOWN' }); Reason = 'TemporaryPushContextCleanupFailed'; Status = $push.Status; Invocation = $push; CleanupStatus = $push.CleanupStatus; ResidualContext = $push.ResidualContext; Disclosure = 'LocalSensitive' }
+    }
+    if ($push.Status -ne 'Succeeded') {
+        return [pscustomobject]@{ Outcome = 'UNKNOWN'; Reason = 'ConditionalPushNotVerified'; Status = 'Unknown'; Invocation = $push }
+    }
+    [pscustomobject]@{ Outcome = 'UNKNOWN'; Reason = 'ConditionalPushAcceptedAwaitingPostcondition'; Status = 'Succeeded'; Invocation = $push }
 }
 
 Export-ModuleMember -Function @(
