@@ -16,6 +16,8 @@ $script:GitEnvironmentOverrides = @(
     'GIT_CONFIG_SYSTEM',
     'GIT_CONFIG_GLOBAL',
     'GIT_CONFIG_NOSYSTEM',
+    'GIT_CONFIG',
+    'GIT_TEMPLATE_DIR',
     'GIT_SSH',
     'GIT_SSH_COMMAND',
     'GIT_PROXY_COMMAND',
@@ -80,6 +82,7 @@ function Invoke-ForjaNativeProcess {
         [Parameter(Mandatory)][string[]]$Arguments,
         [Parameter(Mandatory)][string]$WorkingDirectory,
         [string[]]$EnvironmentToRemove = @(),
+        [hashtable]$EnvironmentToSet = @{},
         [scriptblock]$AfterStartAction
     )
 
@@ -157,6 +160,9 @@ function Invoke-ForjaNativeProcess {
             if ($name -match '\AGIT_CONFIG_(KEY|VALUE)_[0-9]+\z') {
                 [void]$startInfo.Environment.Remove($name)
             }
+        }
+        foreach ($name in $EnvironmentToSet.Keys) {
+            $startInfo.Environment[$name] = [string]$EnvironmentToSet[$name]
         }
 
         $process = [System.Diagnostics.Process]::new()
@@ -1459,6 +1465,54 @@ function Get-ForjaWorktreeIdentity {
     }
 }
 
+function Invoke-ForjaPinnedPublicationPush {
+    param(
+        [Parameter(Mandatory)][string]$GitCommonDirectory,
+        [Parameter(Mandatory)][string]$VerifiedPushUrl,
+        [Parameter(Mandatory)][string]$Lease,
+        [Parameter(Mandatory)][string]$CandidateCommit,
+        [Parameter(Mandatory)][string]$FullReference
+    )
+
+    $notStarted = [pscustomobject]@{ Status = 'NotStarted'; ProcessStarted = $false }
+    $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\','/') + [System.IO.Path]::DirectorySeparatorChar
+    $root = Join-Path $tempRoot ('forja-publication-push-' + [guid]::NewGuid().ToString('N'))
+    $bare = Join-Path $root 'repository.git'
+    $template = Join-Path $root 'template'
+    $globalConfig = Join-Path $root 'global.config'
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $GitCommonDirectory 'objects') -PathType Container)) { return $notStarted }
+        [void](New-Item -ItemType Directory -Path $root,$template -ErrorAction Stop)
+        [System.IO.File]::WriteAllText($globalConfig, '')
+        $isolatedEnvironment = @{ GIT_CONFIG_GLOBAL = $globalConfig; GIT_CONFIG_NOSYSTEM = '1'; GIT_TEMPLATE_DIR = $template }
+        $init = Invoke-ForjaNativeProcess -FilePath 'git' -Arguments @('init','--bare',"--template=$template",$bare) -WorkingDirectory $root -EnvironmentToRemove $script:GitEnvironmentOverrides -EnvironmentToSet $isolatedEnvironment
+        if ($init.Status -ne 'Succeeded') { return $notStarted }
+        $objects = [System.IO.Path]::GetFullPath((Join-Path $GitCommonDirectory 'objects')).Replace('\','/')
+        [System.IO.File]::WriteAllText((Join-Path $bare 'objects/info/alternates'), $objects + "`n")
+        $pushArguments = @("--git-dir=$bare", '--no-replace-objects', '-c', 'push.default=nothing')
+        if ($VerifiedPushUrl.StartsWith('https://github.com/', [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($null -eq (Resolve-ForjaNativeExecutable -Name 'gh')) { return $notStarted }
+            $pushArguments += @('-c', 'credential.helper=!gh auth git-credential', '-c', 'http.followRedirects=false')
+        }
+        $pushArguments += @('push', '--porcelain', '--no-follow-tags', '--no-verify', $Lease, '--', $VerifiedPushUrl, "${CandidateCommit}:${FullReference}")
+        Invoke-ForjaNativeProcess -FilePath 'git' -Arguments $pushArguments -WorkingDirectory $root -EnvironmentToRemove ($script:GitEnvironmentOverrides + $script:ProviderEnvironmentOverrides) -EnvironmentToSet $isolatedEnvironment
+    }
+    catch { $notStarted }
+    finally {
+        $resolvedRoot = [System.IO.Path]::GetFullPath($root)
+        if ($resolvedRoot.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
+            (Split-Path -Leaf $resolvedRoot) -match '\Aforja-publication-push-[0-9a-f]{32}\z' -and
+            (Test-Path -LiteralPath $resolvedRoot)) {
+            try {
+                $attributes = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+                Get-ChildItem -LiteralPath $resolvedRoot -Recurse -Force | ForEach-Object { $_.Attributes = $_.Attributes -band (-bnot $attributes) }
+                Remove-Item -LiteralPath $resolvedRoot -Recurse -ErrorAction Stop
+            }
+            catch { }
+        }
+    }
+}
+
 function Invoke-ForjaConditionalPublicationRef {
     [CmdletBinding()]
     param(
@@ -1501,10 +1555,8 @@ function Invoke-ForjaConditionalPublicationRef {
     if ($mirror.Status -eq 'Succeeded' -and (Get-ForjaSingleOutputLine $mirror) -cne 'false') { return & $failure 'MirrorPushConfiguration' 'REFUSED' }
     if ($mirror.Status -ne 'Succeeded' -and -not ($mirror.Status -eq 'ExitedNonZero' -and $mirror.ExitCode -eq 1)) { return & $failure 'PushConfigurationUnavailable' }
     $lease = "--force-with-lease=${FullReference}:$ExpectedPreviousCommit"
-    $push = Invoke-ForjaGit -RepositoryPath $remote.Repository.RepositoryRoot -Arguments @(
-        '-c', 'push.default=nothing', 'push', '--porcelain', '--no-follow-tags', '--no-verify',
-        $lease, '--', $RemoteName, "${CandidateCommit}:${FullReference}"
-    )
+    $push = Invoke-ForjaPinnedPublicationPush -GitCommonDirectory $remote.Repository.GitCommonDirectory -VerifiedPushUrl $remote.Push.Url -Lease $lease -CandidateCommit $CandidateCommit -FullReference $FullReference
+    if (-not $push.ProcessStarted) { return & $failure 'IsolatedPushUnavailable' }
     if ($push.Status -ne 'Succeeded') {
         return [pscustomobject]@{ Outcome = 'UNKNOWN'; Reason = 'ConditionalPushNotVerified'; Status = 'Unknown'; Invocation = $push }
     }

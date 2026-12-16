@@ -239,6 +239,92 @@ Describe 'FORJA-006 mocked publication execution' {
         $result.Outcome | Should -Be 'SUCCEEDED_VERIFIED'
         $script:writes.Count | Should -Be 0
     }
+    It 'blocks already-published verification when local identity changes during observation' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $script:state.PullRequests = @(New-Pr $script:request)
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $script:localChanged = $false
+        Mock -ModuleName Forja.Publication Test-ForjaPublicationLocal { if ($script:localChanged) { [pscustomobject]@{ Outcome = 'BLOCKED'; Reason = 'LocalSubjectChanged' } } else { [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED' } } }
+        $adapter = @{ Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:localChanged = $true }; $script:state } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'blocks already-published verification when candidate or configuration evidence identity changes' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $script:state.PullRequests = @(New-Pr $script:request)
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        Mock -ModuleName Forja.Publication Test-ForjaEvidenceApplicability { [pscustomobject]@{ Applicable = ($script:subject.candidate.tree -ceq $script:request.CandidateTree -and $script:environment.config -ceq 'approved') } }
+        $script:environment.config = 'approved'
+        $adapter = @{ Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:subject.candidate.tree = 'e' * 40; $script:environment.config = 'changed' }; $script:state } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'blocks already-published verification when evidence becomes unavailable' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $script:state.PullRequests = @(New-Pr $script:request)
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $script:evidenceAvailable = $true
+        Mock -ModuleName Forja.Publication Test-ForjaEvidenceApplicability { [pscustomobject]@{ Applicable = $script:evidenceAvailable } }
+        $adapter = @{ Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:evidenceAvailable = $false }; $script:state } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'blocks already-published verification when the final evidence check cannot run' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $script:state.PullRequests = @(New-Pr $script:request)
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $script:evidenceCheckUnavailable = $false
+        Mock -ModuleName Forja.Publication Test-ForjaEvidenceApplicability { if ($script:evidenceCheckUnavailable) { throw 'evidence store unavailable' }; [pscustomobject]@{ Applicable = $true } }
+        $adapter = @{ Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:evidenceCheckUnavailable = $true }; $script:state } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'blocks already-published verification when authorization expires during observation' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $script:state.PullRequests = @(New-Pr $script:request)
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $adapter = @{ Observe = { param($r) $script:observeCount++; if ($script:observeCount -eq 2) { $script:grant.ExpiresAtUtc = [datetimeoffset]::UtcNow.AddSeconds(-1).ToString('o') }; $script:state } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'classifies a PR-only local failure before any effect as blocked' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $script:localChecks = 0
+        Mock -ModuleName Forja.Publication Test-ForjaPublicationLocal { $script:localChecks++; if ($script:localChecks -eq 4) { [pscustomobject]@{ Outcome = 'BLOCKED'; Reason = 'LocalSubjectChanged' } } else { [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED' } } }
+        $adapter = @{ Observe = { param($r) $script:state }; CreatePr = { $script:writes.Add('CreatePr'); [pscustomobject]@{ Status = 'Succeeded' } } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'BLOCKED'
+        $script:writes.Count | Should -Be 0
+    }
+    It 'keeps PARTIAL after a created ref when the later local check fails' {
+        $script:localChecks = 0
+        Mock -ModuleName Forja.Publication Test-ForjaPublicationLocal { $script:localChecks++; if ($script:localChecks -eq 4) { [pscustomobject]@{ Outcome = 'BLOCKED'; Reason = 'LocalSubjectChanged' } } else { [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED' } } }
+        $adapter = @{ Observe = { param($r) $script:state }; CreateRef = { param($r,$p) $script:writes.Add('CreateRef'); $script:state.BranchCommit = $r.CandidateCommit; [pscustomobject]@{ Status = 'Succeeded' } }; CreatePr = { $script:writes.Add('CreatePr') } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'PARTIAL'
+        $script:writes.ToArray() | Should -Be @('CreateRef')
+    }
+    It 'keeps UNKNOWN after an indeterminate PR-only effect' {
+        $script:state.BranchCommit = $script:request.CandidateCommit
+        $plan = (Get-DevelopmentPublicationMode -Request $script:request -Observation $script:state).Plan
+        $script:grant.TargetDigest = $plan.TargetDigest; $script:grant.Mode = $plan.Mode; $script:grant.Effects = @($plan.Effects)
+        $adapter = @{ Observe = { param($r) $script:state }; CreatePr = { $script:writes.Add('CreatePr'); throw 'response lost' } }
+        $result = Invoke-DevelopmentPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment $script:environment -Authorization $script:grant -Adapter $adapter
+        $result.Outcome | Should -Be 'UNKNOWN'
+        $script:writes.ToArray() | Should -Be @('CreatePr')
+    }
     It 'treats a wrong PR postcondition as UNKNOWN' {
         $adapter = @{
             Observe = { param($r) $script:state }

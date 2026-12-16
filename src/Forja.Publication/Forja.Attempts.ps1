@@ -78,7 +78,7 @@ function Get-ForjaPublicationStoredAttempts {
     param($Request, [string]$Directory)
     if (-not (Test-ForjaPublicationStore -Request $Request -Directory $Directory)) { throw 'AttemptStoreUnavailable' }
     $groups = @{}
-    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Filter '*.json' -File)) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Filter '*.json' -File -Force -ErrorAction Stop)) {
         if ($file.Name -cnotmatch '\A([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([0-9]{4})\.json\z') { throw 'UnexpectedAttemptFile' }
         $id = $Matches[1]
         try { $event = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -ErrorAction Stop }

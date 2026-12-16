@@ -188,6 +188,11 @@ function Invoke-ForjaPublicationCore {
         try { $matching = & $Adapter.Observe $Request } catch { return New-ForjaPublicationResult 'BLOCKED' 'PublicationReobservationFailed' $plan.Mode $plan $history.ToArray() }
         $verified = Get-ForjaPublicationModeCore -Request $Request -Observation $matching
         if ($verified.Outcome -ne 'SUCCEEDED_VERIFIED' -or $verified.Mode -cne 'AlreadyPublished' -or $verified.Plan.TargetDigest -cne $plan.TargetDigest) { return New-ForjaPublicationResult 'BLOCKED' 'PublicationChangedDuringVerification' $plan.Mode $plan $history.ToArray() }
+        $local = Test-ForjaPublicationLocal -Request $Request
+        if ($local.Outcome -ne 'SUCCEEDED_VERIFIED') { return New-ForjaPublicationResult $local.Outcome 'LocalIdentityChangedDuringVerification' $plan.Mode $plan $history.ToArray() }
+        try { $applicability = Test-ForjaEvidenceApplicability -Evidence $Evidence -CurrentSubject $CurrentValidationSubject -CurrentEnvironment $CurrentEnvironment -MaximumAge $MaximumEvidenceAge }
+        catch { return New-ForjaPublicationResult 'BLOCKED' 'EvidenceRecheckUnavailable' $plan.Mode $plan $history.ToArray() }
+        if (-not $applicability.Applicable) { return New-ForjaPublicationResult 'BLOCKED' 'EvidenceBecameStale' $plan.Mode $plan $history.ToArray() }
         $authority = Test-ForjaPublicationAuthorization -Authorization $Authorization -Plan $plan
         if ($authority.Outcome -ne 'SUCCEEDED_VERIFIED') { return $authority }
         $history.Add([pscustomobject]@{ Stage = 'VerifiedExisting'; Observation = $matching })
@@ -252,7 +257,7 @@ function Invoke-ForjaPublicationCore {
     # A PR-only continuation also arrives here. The exact branch and authoritative
     # PR absence are re-observed, including pending-request state, before creation.
     $local = Test-ForjaPublicationLocal -Request $Request
-    if ($local.Outcome -ne 'SUCCEEDED_VERIFIED') { return New-ForjaPublicationResult 'PARTIAL' 'LocalIdentityChangedAfterEffect' $plan.Mode $plan $history.ToArray() }
+    if ($local.Outcome -ne 'SUCCEEDED_VERIFIED') { return New-ForjaPublicationResult $(if ($plan.Mode -ceq 'Initial') { 'PARTIAL' } else { $local.Outcome }) 'LocalIdentityChangedBeforePr' $plan.Mode $plan $history.ToArray() }
     $applicability = Test-ForjaEvidenceApplicability -Evidence $Evidence -CurrentSubject $CurrentValidationSubject -CurrentEnvironment $CurrentEnvironment -MaximumAge $MaximumEvidenceAge
     if (-not $applicability.Applicable) { return New-ForjaPublicationResult $(if ($plan.Mode -ceq 'Initial') { 'PARTIAL' } else { 'BLOCKED' }) 'EvidenceBecameStale' $plan.Mode $plan $history.ToArray() }
     $authority = Test-ForjaPublicationAuthorization -Authorization $Authorization -Plan $plan

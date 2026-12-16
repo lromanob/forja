@@ -49,6 +49,58 @@ BeforeAll {
            worktree = @{ path = $Request.WorktreePath; branchRef = $Request.BranchRef }
            task = @{ id = $Request.TaskId; scopeRevision = $Request.ScopeRevision } }
     }
+    function Save-BoundaryAttempt { param($Request,$Store,$AuthorizationId,[string]$Outcome = '')
+        $plan = (Get-DevelopmentPublicationMode -Request $Request -Observation (New-BoundaryObservation $Request)).Plan
+        & (Get-Module Forja.Publication) {
+            param($request,$directory,$id,$plan,$outcome)
+            $context = [pscustomobject]@{
+                Request = $request; Directory = $directory; AttemptId = [guid]::NewGuid().ToString('D')
+                AuthorizationId = $id; Plan = $plan; RequestDigest = (Get-ForjaObjectIdentity -InputObject $request); Sequence = 0
+            }
+            if (-not (Save-ForjaPublicationEvent -Context $context -Stage 'Prepared' -Transmission 'NotStarted')) { throw 'Fixture attempt could not be saved' }
+            if ($outcome -and -not (Save-ForjaPublicationEvent -Context $context -Stage 'Completed' -Transmission 'Finished' -Outcome $outcome)) { throw 'Fixture completion could not be saved' }
+        } $Request $Store $AuthorizationId $plan $Outcome
+    }
+    function Invoke-RestartedBoundaryMutation { param($Request,$Store,$Grant,$TestRoot)
+        $inputPath = Join-Path $TestRoot ([guid]::NewGuid().ToString('N') + '.json')
+        $scriptPath = Join-Path $TestRoot ([guid]::NewGuid().ToString('N') + '.ps1')
+        $markerPath = Join-Path $TestRoot ([guid]::NewGuid().ToString('N') + '.write')
+        [System.IO.File]::WriteAllText($inputPath, (ConvertTo-Json -InputObject @{ Request = $Request; Grant = $Grant } -Depth 15))
+        @'
+param($ModulePath,$InputPath,$Store,$Marker)
+Import-Module $ModulePath -Force
+$payload = Get-Content -LiteralPath $InputPath -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+$request = $payload.Request
+$global:writeMarker = $Marker
+$global:restartObservation = @{
+    Source = 'ProviderAuthoritative'; ObservedAtUtc = [datetimeoffset]::UtcNow.ToString('o')
+    ProviderId = $request.ProviderId; ProviderNameWithOwner = $request.ProviderNameWithOwner; ProviderIsFork = $false
+    BaseRef = $request.BaseRef; BaseCommit = $request.BaseCommit; BranchRef = $request.BranchRef
+    BranchCommit = $null; PrQueryComplete = $true; PendingRequestState = 'None'; PullRequests = @()
+}
+& (Get-Module Forja.Publication) {
+    Set-Item Function:\Test-ForjaPublicationStore -Value { $true }
+    Set-Item Function:\Test-ForjaPublicationLocal -Value { [pscustomobject]@{ Outcome = 'SUCCEEDED_VERIFIED' } }
+    Set-Item Function:\Test-ForjaEvidenceApplicability -Value { [pscustomobject]@{ Applicable = $true } }
+    Set-Item Function:\New-ForjaProductionPublicationAdapter -Value {
+        @{
+            Observe = { param($r) $global:restartObservation }
+            CreateRef = { [System.IO.File]::WriteAllText($global:writeMarker,'CreateRef'); [pscustomobject]@{ Status = 'Succeeded' } }
+            CreatePr = { [System.IO.File]::WriteAllText($global:writeMarker,'CreatePr'); [pscustomobject]@{ Status = 'Succeeded' } }
+        }
+    }
+}
+$subject = @{ candidate = @{ commit = $request.CandidateCommit; tree = $request.CandidateTree }; repository = @{ repositoryRoot = $request.RepositoryRoot }; worktree = @{ path = $request.WorktreePath; branchRef = $request.BranchRef }; task = @{ id = $request.TaskId; scopeRevision = $request.ScopeRevision } }
+$evidence = @{ aggregate = @{ verification = 'PASS'; operationOutcome = 'SUCCEEDED_VERIFIED' } }
+$result = Forja.Publication\Invoke-ForjaPublication -Request $request -Evidence $evidence -CurrentValidationSubject $subject -CurrentEnvironment @{} -Authorization $payload.Grant -AttemptDirectory $Store
+@{ Outcome = $result.Outcome; Reason = $result.Reason } | ConvertTo-Json -Compress
+'@ | Set-Content -LiteralPath $scriptPath
+        $pwsh = @(Get-Command pwsh -CommandType Application -All | Where-Object { $_.Source -notlike '*WindowsApps\pwsh.exe' })[0].Source
+        $modulePath = Join-Path $PSScriptRoot '..\src\Forja.Publication\Forja.Publication.psm1'
+        $output = & $pwsh -NoLogo -NoProfile -File $scriptPath $modulePath $inputPath $Store $markerPath
+        $LASTEXITCODE | Should -Be 0
+        [pscustomobject]@{ Result = ($output | Select-Object -Last 1 | ConvertFrom-Json); WriteCount = [int](Test-Path -LiteralPath $markerPath) }
+    }
 }
 
 Describe 'FORJA-006 public mutation and persistent attempt boundary' {
@@ -110,6 +162,20 @@ Describe 'FORJA-006 public mutation and persistent attempt boundary' {
         $events[-1].actualPrHead | Should -Be $script:request.CandidateCommit
         (Forja.Publication\Invoke-ForjaPublication -Request $script:request -Evidence $script:evidence -CurrentValidationSubject $script:subject -CurrentEnvironment @{} -Authorization $script:grant -AttemptDirectory $script:store).Reason | Should -Be 'AuthorizationAlreadyUsed'
         $script:writes.Count | Should -Be 2
+    }
+    It 'blocks a hidden unresolved attempt after process restart' -Skip:(-not $IsWindows) {
+        Save-BoundaryAttempt -Request $script:request -Store $script:store -AuthorizationId ([guid]::NewGuid().ToString('D'))
+        Get-ChildItem -LiteralPath $script:store -Filter '*.json' -File | ForEach-Object { $_.Attributes = $_.Attributes -bor [System.IO.FileAttributes]::Hidden }
+        $restarted = Invoke-RestartedBoundaryMutation -Request $script:request -Store $script:store -Grant $script:grant -TestRoot $TestDrive
+        $restarted.Result.Reason | Should -Be 'PriorPublicationAttemptUnresolved'
+        $restarted.WriteCount | Should -Be 0
+    }
+    It 'blocks reuse of a consumed grant hidden after process restart' -Skip:(-not $IsWindows) {
+        Save-BoundaryAttempt -Request $script:request -Store $script:store -AuthorizationId $script:grant.Id -Outcome 'SUCCEEDED_VERIFIED'
+        Get-ChildItem -LiteralPath $script:store -Filter '*.json' -File | ForEach-Object { $_.Attributes = $_.Attributes -bor [System.IO.FileAttributes]::Hidden }
+        $restarted = Invoke-RestartedBoundaryMutation -Request $script:request -Store $script:store -Grant $script:grant -TestRoot $TestDrive
+        $restarted.Result.Reason | Should -Be 'AuthorizationAlreadyUsed'
+        $restarted.WriteCount | Should -Be 0
     }
     It 'fails before transmitting when the pre-effect record cannot be saved' {
         $script:saves = 0

@@ -6,8 +6,10 @@ BeforeAll {
     if (-not ($script:fixtureRoot + [System.IO.Path]::DirectorySeparatorChar).StartsWith($safeRoot,[System.StringComparison]::OrdinalIgnoreCase)) { throw 'Fixture escaped TestDrive' }
     New-Item -ItemType Directory -Path $script:fixtureRoot | Out-Null
     $script:bare = Join-Path $script:fixtureRoot 'remote.git'
+    $script:uncheckedBare = Join-Path $script:fixtureRoot 'unchecked.git'
     $script:work = Join-Path $script:fixtureRoot 'work'
     & git init --bare $script:bare | Out-Null
+    & git init --bare $script:uncheckedBare | Out-Null
     & git init -b main $script:work | Out-Null
     & git -C $script:work config user.name 'FORJA fixture'
     & git -C $script:work config user.email 'fixture@example.invalid'
@@ -28,6 +30,7 @@ BeforeAll {
     $script:remoteIdentity = [pscustomobject]@{
         Outcome = 'SUCCEEDED_VERIFIED'; Host = 'github.com'; NameWithOwner = 'owner/repo'
         Repository = $repository
+        Push = [pscustomobject]@{ Url = $script:bare }
     }
     function Invoke-DevelopmentConditionalRef {
         param($RepositoryPath,$RemoteName,$ProviderNameWithOwner,$FullReference,$CandidateCommit,$ExpectedPreviousCommit)
@@ -53,6 +56,61 @@ Describe 'FORJA-006 exact-head native conditional push in a disposable bare remo
         $secondCreate = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:second -ExpectedPreviousCommit ''
         $secondCreate.Status | Should -Be 'Unknown'
         (& git --git-dir=$script:bare rev-parse $ref).Trim() | Should -Be $script:first
+    }
+    It 'keeps the approved destination when pushurl changes after remote verification' {
+        $ref = 'refs/heads/destination-race'
+        & git -C $script:work config remote.origin.pushurl $script:bare
+        Mock -ModuleName Forja.GitIdentity Invoke-ForjaGit {
+            & git -C $script:work config remote.origin.pushurl $script:uncheckedBare
+            [pscustomobject]@{ Status = 'ExitedNonZero'; ExitCode = 1 }
+        } -ParameterFilter { $Arguments.Count -ge 4 -and $Arguments[0] -eq 'config' -and $Arguments[-1] -eq 'remote.origin.mirror' }
+        try {
+            $result = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:first -ExpectedPreviousCommit ''
+            $result.Status | Should -BeIn @('Succeeded','NotStarted')
+            (& git --git-dir=$script:uncheckedBare for-each-ref --format='%(refname)' $ref) | Should -BeNullOrEmpty
+            $approved = & git --git-dir=$script:bare for-each-ref --format='%(objectname)' $ref
+            if ($result.Status -eq 'Succeeded') { $approved.Trim() | Should -Be $script:first }
+        }
+        finally { & git -C $script:work config --unset remote.origin.pushurl }
+    }
+    It 'ignores a URL rewrite added after remote verification' {
+        $ref = 'refs/heads/rewrite-race'
+        $script:rewriteKey = "url.$($script:uncheckedBare).insteadOf"
+        Mock -ModuleName Forja.GitIdentity Invoke-ForjaGit {
+            & git -C $script:work config $script:rewriteKey $script:bare
+            [pscustomobject]@{ Status = 'ExitedNonZero'; ExitCode = 1 }
+        } -ParameterFilter { $Arguments.Count -ge 4 -and $Arguments[0] -eq 'config' -and $Arguments[-1] -eq 'remote.origin.mirror' }
+        try {
+            $result = Invoke-DevelopmentConditionalRef -RepositoryPath $script:work -RemoteName origin -ProviderNameWithOwner owner/repo -FullReference $ref -CandidateCommit $script:first -ExpectedPreviousCommit ''
+            $result.Status | Should -BeIn @('Succeeded','NotStarted')
+            (& git -C $script:work remote get-url --push origin).Trim() | Should -Be $script:uncheckedBare
+            (& git --git-dir=$script:uncheckedBare for-each-ref --format='%(refname)' $ref) | Should -BeNullOrEmpty
+            if ($result.Status -eq 'Succeeded') { (& git --git-dir=$script:bare rev-parse $ref).Trim() | Should -Be $script:first }
+        }
+        finally { & git -C $script:work config --unset-all $script:rewriteKey }
+    }
+    It 'pins GitHub HTTPS transport with explicit CLI credentials in isolated configuration' {
+        $script:capturedPush = $null
+        Mock -ModuleName Forja.GitIdentity Resolve-ForjaNativeExecutable { 'gh' } -ParameterFilter { $Name -eq 'gh' }
+        Mock -ModuleName Forja.GitIdentity Invoke-ForjaNativeProcess {
+            if ($Arguments[0] -eq 'init') {
+                New-Item -ItemType Directory -Path (Join-Path $Arguments[-1] 'objects/info') -Force | Out-Null
+                return [pscustomobject]@{ Status = 'Succeeded'; ProcessStarted = $true }
+            }
+            $script:capturedPush = [pscustomobject]@{ Arguments = @($Arguments); EnvironmentToRemove = @($EnvironmentToRemove); EnvironmentToSet = $EnvironmentToSet }
+            [pscustomobject]@{ Status = 'Succeeded'; ProcessStarted = $true }
+        }
+        $result = InModuleScope Forja.GitIdentity -Parameters @{ common = $script:remoteIdentity.Repository.GitCommonDirectory; candidate = $script:first } {
+            param($common,$candidate)
+            Invoke-ForjaPinnedPublicationPush -GitCommonDirectory $common -VerifiedPushUrl 'https://github.com/owner/repo.git' -Lease '--force-with-lease=refs/heads/task:' -CandidateCommit $candidate -FullReference 'refs/heads/task'
+        }
+        $result.Status | Should -Be 'Succeeded'
+        $script:capturedPush.Arguments | Should -Contain 'https://github.com/owner/repo.git'
+        $script:capturedPush.Arguments | Should -Contain 'credential.helper=!gh auth git-credential'
+        $script:capturedPush.Arguments | Should -Contain 'http.followRedirects=false'
+        $script:capturedPush.Arguments | Should -Not -Contain 'origin'
+        $script:capturedPush.EnvironmentToSet.GIT_CONFIG_NOSYSTEM | Should -Be '1'
+        $script:capturedPush.EnvironmentToRemove | Should -Contain 'GH_HOST'
     }
     It 'updates strictly forward and rejects a stale expected head even when normal push would advance' {
         $ref = 'refs/heads/update-test'
